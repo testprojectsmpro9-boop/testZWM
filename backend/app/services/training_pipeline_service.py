@@ -498,6 +498,52 @@ def _send_to_queue(job_id: str) -> str:
     return result.id
 
 
+def attempt_limit(db: Session, job_id: str) -> int:
+    """
+    Highest attempt number a job may reach. Every administrator retry of a failed
+    job grants one more budget of TRAINING_MAX_ATTEMPTS; attempt numbers keep
+    increasing (they are the fencing token), so a retry never reuses one.
+    """
+    from app.models.training import TrainingJobEvent
+    retries = db.query(TrainingJobEvent).filter(
+        TrainingJobEvent.job_id == job_id, TrainingJobEvent.event_type == "admin_retry").count()
+    return settings.TRAINING_MAX_ATTEMPTS * (1 + retries)
+
+
+class JobRetryError(Exception):
+    pass
+
+
+def retry_failed_snapshot_job(db: Session, job_id: str) -> TrainingJob:
+    """
+    Explicit admin action: put a FAILED snapshot job back in the queue. The job keeps
+    its snapshot (immutable membership), its history and its attempt counter.
+    """
+    job = (db.query(TrainingJob).filter(TrainingJob.job_id == job_id)
+           .with_for_update().populate_existing().first())
+    if job is None:
+        db.rollback()
+        raise LookupError("job_not_found")
+    if job.snapshot_id is None:
+        db.rollback()
+        raise JobRetryError("only snapshot training jobs can be retried")
+    if job.status != "failed":
+        db.rollback()
+        raise JobRetryError(f"job is {job.status}; only failed jobs can be retried")
+    job.status = "queued"
+    job.dispatched_at = None
+    job.worker_id = None
+    job.lease_expires_at = None
+    job.completed_at = None
+    if job.dataset_status == DATASET_FAILED:
+        job.dataset_status = DATASET_PENDING
+    job.error_message = f"administrator retry after: {job.error_message or 'failure'}"[:4000]
+    db.commit()
+    db.refresh(job)
+    logger.warning("TRAINING_JOB_ADMIN_RETRY | job_id=%s | attempts_so_far=%s", job_id, job.attempt_count)
+    return job
+
+
 def _aware(ts: Optional[datetime]) -> Optional[datetime]:
     return ts if ts is None or ts.tzinfo else ts.replace(tzinfo=timezone.utc)
 
@@ -534,10 +580,11 @@ def requeue_abandoned_jobs(db: Session, now: Optional[datetime] = None) -> list:
             db.rollback()
             continue
         note = f"attempt {job.attempt_count} abandoned by {job.worker_id} (lease expired {lease.isoformat()})"
-        if job.attempt_count >= settings.TRAINING_MAX_ATTEMPTS:
+        limit = attempt_limit(db, job_id)
+        if job.attempt_count >= limit:
             job.status = "failed"
             job.completed_at = now
-            job.error_message = f"{note}; retry limit {settings.TRAINING_MAX_ATTEMPTS} reached"
+            job.error_message = f"{note}; retry limit {limit} reached"
             results.append({"job_id": job_id, "result": "failed_retries_exhausted"})
         else:
             job.status = "queued"
@@ -625,10 +672,11 @@ def claim_snapshot_job(db: Session, job_id: str, worker_id: str, now: Optional[d
     if job.status != "queued" and not abandoned:
         db.rollback()
         return None
-    if job.attempt_count >= settings.TRAINING_MAX_ATTEMPTS:
+    limit = attempt_limit(db, job_id)
+    if job.attempt_count >= limit:
         job.status = "failed"
         job.completed_at = now
-        job.error_message = f"retry limit {settings.TRAINING_MAX_ATTEMPTS} reached"
+        job.error_message = f"retry limit {limit} reached"
         job.worker_id = None
         job.lease_expires_at = None
         db.commit()
@@ -723,9 +771,14 @@ def _fenced_update(session_factory, job_id: str, owner_id: str, owner_attempt: i
 def _release_or_fail(session_factory, job_id, worker_id, attempt, error: str) -> str:
     """Retryable failure: re-queue unless the retry limit is reached."""
     now = datetime.now(timezone.utc)
-    if attempt >= settings.TRAINING_MAX_ATTEMPTS:
+    db = session_factory()
+    try:
+        limit = attempt_limit(db, job_id)
+    finally:
+        db.close()
+    if attempt >= limit:
         _fenced_update(session_factory, job_id, worker_id, attempt, status="failed", completed_at=now,
-                       error_message=f"{error}; retry limit {settings.TRAINING_MAX_ATTEMPTS} reached",
+                       error_message=f"{error}; retry limit {limit} reached",
                        worker_id=None, lease_expires_at=None)
         return f"Job {job_id} failed: {error} (retries exhausted)"
     _fenced_update(session_factory, job_id, worker_id, attempt, status="queued", dispatched_at=None,
@@ -784,6 +837,13 @@ def run_snapshot_job(job_id: str, *, session_factory, train_fn, worker_id: Optio
         except Exception as exc:
             if hb.lost:
                 return f"Job {job_id} attempt {attempt} lost its lease; result discarded"
+            if exc.__class__.__name__ == "TrainingConfigError":
+                # Invalid admin settings / no CUDA: retrying cannot help. Fail now; an admin
+                # fixes the settings and retries the job explicitly.
+                _fenced_update(session_factory, job_id, worker_id, attempt, status="failed",
+                               error_message=f"training configuration invalid: {exc}",
+                               completed_at=datetime.now(timezone.utc), worker_id=None, lease_expires_at=None)
+                return f"Job {job_id} failed: training configuration invalid"
             return _release_or_fail(session_factory, job_id, worker_id, attempt, f"training crashed: {exc}")
         if hb.lost:
             return f"Job {job_id} attempt {attempt} lost its lease; result discarded"

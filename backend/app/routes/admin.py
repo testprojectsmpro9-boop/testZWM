@@ -427,8 +427,16 @@ def approve_image(image_id: str, request_in: ImageApproveRequest, admin: User = 
     if not img:
         raise HTTPException(status_code=404, detail="Image not found")
         
+    if action == "reject" and (img.training_sequence is not None or img.status == "permanent"):
+        # Labeled images are governed by the label review (A6.0) and, once eligible, by
+        # immutable snapshots; an upload rejection must not silently rewrite them.
+        raise HTTPException(status_code=409, detail="Image is already labeled and in permanent storage; "
+                                                    "use the label review to reject its label.")
     if action == "approve":
-        img.status = "approved"
+        # Approving the upload of an already-promoted image must not demote it from
+        # 'permanent' (that would make its label ineligible for training).
+        if img.status != "permanent":
+            img.status = "approved"
         img.is_validated = True
         
         uploader = db.query(User).filter(User.user_id == img.user_id).first()
@@ -549,6 +557,13 @@ def analytics_overview(admin: User = Depends(require_admin), db: Session = Depen
         "total_categories": total_categories,
         "total_training_jobs": total_training_jobs,
     }
+
+
+@router.get("/analytics/labeling", response_model=dict)
+def analytics_labeling(admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    """Block A9: image labeling/training cards and milestone progress (lifecycle-derived)."""
+    from app.services.dashboard_metrics_service import admin_overview
+    return admin_overview(db)
 
 
 @router.get("/analytics/leaderboard", response_model=dict)

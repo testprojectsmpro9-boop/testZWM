@@ -4,6 +4,7 @@ import {
   fetchMonitoringSummary,
   fetchMonitoringTimeline,
   fetchTrainingJobsPage,
+  retryTrainingJob,
   fetchTrainingJobDetail,
   fetchEvaluationsPage,
   fetchDeploymentsPage,
@@ -145,6 +146,26 @@ const MonitoringView = () => {
       if (historyFor.current === jobId) setJobHistory({ id: jobId, items: [], error: err.message });
     }
   };
+  // Manual recovery of a FAILED snapshot training job (same immutable snapshot, new attempt).
+  const [retry, setRetry] = useState({ busy: null, message: '', error: '' });
+  const handleRetry = async (job, ev) => {
+    ev.stopPropagation();
+    if (!window.confirm(`Retry training job ${job.version}? It is queued again for the training worker ` +
+      `on the same snapshot.${job.error_message ? `
+
+Last error: ${job.error_message}` : ''}`)) return;
+    setRetry({ busy: job.job_id, message: '', error: '' });
+    try {
+      const r = await retryTrainingJob(job.job_id);
+      const d = (r.dispatch || []).find((x) => x.job_id === job.job_id);
+      setRetry({ busy: null, error: '', message: `Job ${job.version} re-queued` +
+        (d ? ` (${d.result === 'dispatched' ? 'sent to the worker queue' : `queue: ${d.result}`})` : '') + '.' });
+    } catch (err) {
+      setRetry({ busy: null, message: '', error: err.message || 'Retry failed.' });
+    } finally {
+      reloadJobs(); refresh();
+    }
+  };
   const degraded = Boolean(summaryError);           // last summary request failed: health values are unknown
 
   const alerts = summary?.alerts || [];
@@ -162,7 +183,7 @@ const MonitoringView = () => {
         <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
           <h1 style={{ fontSize: '32px', fontWeight: 800, color: '#38240d', fontFamily: 'var(--font-main)', lineHeight: '1.2' }}>Monitoring</h1>
           <p style={{ fontSize: '14px', color: '#786c5e' }}>
-            Training pipeline, evaluations, approvals, deployments and system health (read-only).
+            Training pipeline, evaluations, approvals, deployments and system health. Failed training jobs can be retried.
           </p>
           <span data-testid="poll-status" style={{ fontSize: '12px', color: stale || summaryError ? '#b45309' : '#786c5e' }}>
             {lastSuccess ? `Updated ${lastSuccess.toLocaleTimeString()}` : 'Loading…'}
@@ -238,13 +259,15 @@ const MonitoringView = () => {
           <Pager offset={jobOffset} total={jobs.total} onChange={setJobOffset} label="Jobs pagination" />
         </div>
         <ErrorBox message={jobs.error} />
+        <ErrorBox message={retry.error} />
+        {retry.message && <div role="status" style={{ fontSize: '13px', color: '#15803d' }}>{retry.message}</div>}
         <div style={{ overflowX: 'auto' }}>
           <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
             <thead><tr style={{ textAlign: 'left', color: '#786c5e', borderBottom: '1.5px solid var(--color-border)' }}>
-              {['Version', 'Trigger', 'Status', 'Attempts', 'Dispatches', 'Created', 'Lease expires', 'Last error'].map((h) => <th key={h} style={{ padding: '6px 8px' }}>{h}</th>)}
+              {['Version', 'Trigger', 'Status', 'Attempts', 'Dispatches', 'Created', 'Lease expires', 'Last error', 'Action'].map((h) => <th key={h} style={{ padding: '6px 8px' }}>{h}</th>)}
             </tr></thead>
             <tbody>
-              {jobs.items.length === 0 && !jobs.loading && <tr><td colSpan={8} style={{ padding: '8px', color: '#786c5e' }}>No training jobs match this filter.</td></tr>}
+              {jobs.items.length === 0 && !jobs.loading && <tr><td colSpan={9} style={{ padding: '8px', color: '#786c5e' }}>No training jobs match this filter.</td></tr>}
               {jobs.items.map((j) => (
                 <React.Fragment key={j.job_id}>
                   <tr data-job={j.version} style={{ borderBottom: '1px solid var(--color-border)', cursor: 'pointer' }} onClick={() => toggleJob(j.job_id)}>
@@ -256,9 +279,18 @@ const MonitoringView = () => {
                     <td style={{ padding: '6px 8px' }}>{when(j.created_at)}</td>
                     <td style={{ padding: '6px 8px' }}>{when(j.lease_expires_at)}</td>
                     <td style={{ padding: '6px 8px', color: '#b91c1c', maxWidth: '280px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={j.error_message || ''}>{j.error_message || ''}</td>
+                    <td style={{ padding: '6px 8px' }}>
+                      {j.status === 'failed' && j.snapshot_id != null && (
+                        <button type="button" className="login-btn" data-testid={`retry-${j.job_id}`}
+                          style={{ width: 'auto', padding: '4px 10px', fontSize: '12px', borderRadius: '8px' }}
+                          disabled={retry.busy === j.job_id} onClick={(ev) => handleRetry(j, ev)}>
+                          <RefreshCw size={12} /> {retry.busy === j.job_id ? 'Retrying…' : 'Retry'}
+                        </button>
+                      )}
+                    </td>
                   </tr>
                   {openJob === j.job_id && (
-                    <tr><td colSpan={8} style={{ padding: '8px 12px', background: '#fffbeb' }} data-testid="job-history">
+                    <tr><td colSpan={9} style={{ padding: '8px 12px', background: '#fffbeb' }} data-testid="job-history">
                       <ErrorBox message={jobHistory.error} />
                       <strong style={{ fontSize: '12px' }}>Attempt history</strong>
                       {jobHistory.id !== j.job_id && <div style={{ fontSize: '12px', color: '#786c5e' }}>Loading…</div>}

@@ -10,7 +10,7 @@ from app.models.category import Category
 from app.tasks.training_tasks import train_model
 from worker import training_worker
 from test_training_worker import (  # noqa: F401
-    setup_permanent_image, ensure_db_available, _model_state, _restore_model_state,
+    setup_permanent_image, scope_dataset_to, release_eligibility, ensure_db_available, _model_state, _restore_model_state,
 )
 
 
@@ -46,7 +46,7 @@ def _patch_training(monkeypatch, fn):
     monkeypatch.setattr(training_tasks, 'run_ultralytics_training', fn)
 
 
-def test_celery_task_success(monkeypatch, db):
+def test_celery_task_success(monkeypatch, db, request):
     ensure_db_available()
     
     # Create category
@@ -58,8 +58,11 @@ def test_celery_task_success(monkeypatch, db):
     db.add(cat)
     db.commit()
     
-    # Create permanent image
-    setup_permanent_image(db)
+    # Create a governed, training-eligible permanent image
+    img = setup_permanent_image(db, eligible=True)
+    image_id = img.image_id
+    request.addfinalizer(lambda: release_eligibility(db, image_id))
+    scope_dataset_to(monkeypatch, image_id)
     
     # Create queued job
     job = TrainingJob(version='v1', status='queued')
@@ -89,7 +92,9 @@ def test_celery_task_success(monkeypatch, db):
     
     mv = db.query(ModelVersion).filter(ModelVersion.job_id == job.job_id).first()
     assert mv is not None
-    assert mv.is_current is True
+    # ZWM-TRAINING-READY-01: finishing training never activates a model by default.
+    assert mv.is_current is False
+    assert "activation: registered (automatic activation disabled)" in result
     assert mv.map_score == 0.8
 
 
@@ -154,6 +159,14 @@ def test_celery_task_retry_transient_failure(monkeypatch, db):
         
     assert len(retry_called) == 1
     assert isinstance(retry_called[0], OperationalError)
+    # The job is handed back to 'queued' so the retried delivery can claim it
+    # (ZWM-TRAINING-READY-01: before, it stayed 'running' and every retry skipped it).
+    db.expire_all()
+    j = db.query(TrainingJob).filter(TrainingJob.job_id == job.job_id).first()
+    assert j.status == 'queued'
+    # Do not leave a queued legacy job behind for other tests' polling workers.
+    j.status = 'failed'
+    db.commit()
 
 
 def test_celery_task_retry_exhausted(monkeypatch, db):
@@ -198,26 +211,24 @@ def test_celery_task_duplicate_worker_skips(db):
     assert j.status == 'running'  # unchanged
 
 
-def test_api_trigger_async(client, admin_auth, monkeypatch):
-    # Mock check_dataset_readiness to return True
-    monkeypatch.setattr('app.routes.ml.check_dataset_readiness', lambda db: (True, [{"class_name": "plastic", "validated_count": 500}]))
-    
-    # Mock trigger_training_job to return a fake TrainingJob
-    fake_job = TrainingJob(job_id='fake-celery-job-id', version='v6', status='queued')
-    monkeypatch.setattr('app.routes.ml.trigger_training_job', lambda db, version, class_counts: fake_job)
-    
-    # Mock Celery delay call
+def test_api_trigger_never_uses_legacy_path(client, admin_auth, monkeypatch):
+    """
+    ZWM-TRAINING-READY-01: POST /api/ml/train only trains locked snapshots. With no
+    milestone reached it refuses (400); it never creates a legacy job, never calls the
+    legacy Celery path directly and never starts an in-process training thread.
+    """
     delay_called_with = []
     monkeypatch.setattr(train_model, 'delay', lambda job_id: delay_called_with.append(job_id))
-    
-    r = client.post(
-        "/api/ml/train",
-        headers=admin_auth["headers"]
-    )
-    
-    assert r.status_code == 201
-    data = r.json()
-    assert data["job_id"] == 'fake-celery-job-id'
-    assert data["status"] == 'queued'
-    assert len(delay_called_with) == 1
-    assert delay_called_with[0] == 'fake-celery-job-id'
+    monkeypatch.setattr(
+        'app.services.training_dataset_service.reconcile_training_snapshots', lambda db: [])
+    before = SessionLocal().query(TrainingJob).filter(TrainingJob.snapshot_id.is_(None)).count()
+
+    r = client.post("/api/ml/train", headers=admin_auth["headers"])
+
+    assert r.status_code in (400, 201)
+    assert delay_called_with == []
+    session = SessionLocal()
+    try:
+        assert session.query(TrainingJob).filter(TrainingJob.snapshot_id.is_(None)).count() == before
+    finally:
+        session.close()

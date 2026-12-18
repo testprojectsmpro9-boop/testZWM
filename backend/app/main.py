@@ -63,6 +63,7 @@ from app.routes.lifecycle import router as lifecycle_router
 from app.routes.category import router as category_router
 from app.routes.ai_segmentation import router as ai_segmentation_router
 from app.routes.label_revisions import router as label_revisions_router
+from app.routes.upload_batches import router as upload_batches_router
 from app.services.cleanup_worker import start_scheduler, stop_scheduler
 
 # ---------------------------------------------------------------------------
@@ -84,7 +85,11 @@ def init_db_and_seed():
         from app.models.category import Category
         from app.routes.auth import get_password_hash
 
-        Base.metadata.create_all(bind=engine)
+        # Alembic owns the schema: startup never creates migrated tables (A7.1
+        # reconciliation). It only reports an outdated database and creates the
+        # unmigrated legacy system_settings table when missing.
+        from app.services.schema_guard import prepare_schema
+        prepare_schema(engine)
 
         db = SessionLocal()
         try:
@@ -253,6 +258,15 @@ app.add_exception_handler(StarletteHTTPException, http_exception_handler)
 app.add_exception_handler(RequestValidationError, validation_exception_handler)
 app.add_exception_handler(Exception, unhandled_exception_handler)
 
+# Block A7.1: bound upload request bodies before multipart parsing spools them.
+# Registered before CORS so it runs inside it (a 413 still carries CORS headers).
+from app.middleware.upload_size_limit import UploadSizeLimitMiddleware
+app.add_middleware(
+    UploadSizeLimitMiddleware,
+    paths=["/api/images/upload"],
+    max_bytes_getter=lambda: settings.MAX_UPLOAD_REQUEST_BYTES,
+)
+
 # ---------------------------------------------------------------------------
 # CORS — origins come from settings, NOT hardcoded '*'
 # In development:  http://localhost:3000, http://localhost:5173, etc.
@@ -292,6 +306,7 @@ app.include_router(annotation_router, prefix="/api/annotations", tags=["Annotati
 app.include_router(lifecycle_router, prefix="/api/lifecycle", tags=["Lifecycle"])
 app.include_router(ai_segmentation_router, prefix="/api/ai", tags=["AI Segmentation"])
 app.include_router(label_revisions_router, prefix="/api/label-revisions", tags=["Label Revisions"])
+app.include_router(upload_batches_router, prefix="/api/upload-batches", tags=["Upload Batches"])
 
 
 

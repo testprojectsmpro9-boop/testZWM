@@ -19,7 +19,6 @@ from app.schemas.schemas import (
     ModelRollbackRequest,
     PredictionFeedbackCreate,
 )
-from app.services.training_service import check_dataset_readiness, trigger_training_job
 
 router = APIRouter()
 
@@ -289,43 +288,84 @@ def trigger_training(
     db: Session = Depends(get_db),
 ):
     """
-    Create a training job and queue it for Celery execution.
+    Admin "Train" action (ZWM-TRAINING-READY-01). Training ALWAYS runs on an
+    immutable cumulative snapshot through the leased Celery pipeline:
+
+    1. lock every milestone that is reached but not yet snapshotted (this creates
+       the automatic job when auto-training is on);
+    2. if the newest locked snapshot has no job (auto-training off), create one;
+    3. otherwise, if no milestone is reached, refuse with 400.
+
+    The former legacy path (training on whatever was in uploads/, fabricated labels
+    for un-annotated uploads, a synthetic sample image, an in-process thread when the
+    broker was down, automatic activation) is no longer reachable from the API.
     """
-    ready, stats = check_dataset_readiness(db)
+    from app.models.training import TrainingSnapshot
+    from app.services.training_dataset_service import get_training_progress, reconcile_training_snapshots
+    from app.services.training_pipeline_service import (
+        SnapshotJobExistsError,
+        create_snapshot_training_job,
+        dispatch_pending_training_jobs,
+        job_to_dict,
+    )
+    from app.services.monitoring_service import public_paths
 
-    # Compute next version
-    job_count = db.query(TrainingJob).count()
-    version = f"v{job_count + 1}"
-
-    # Build class counts from stats
-    class_counts = {s["class_name"]: s["validated_count"] for s in stats} if stats else {}
-
-    job = trigger_training_job(db, version=version, class_counts=class_counts)
-    if not job:
-        raise HTTPException(status_code=500, detail="Failed to create training job")
-
-    # Enqueue in Celery or execute in background thread fallback if Celery worker is offline
-    try:
-        from app.tasks.training_tasks import train_model
-        res = train_model.delay(job.job_id)
-    except Exception as e:
-        logger.warning(f"Celery queue note: {e}. Spawning background thread for YOLO training...")
-        import threading
-        def run_bg_training(j_id):
-            from app.tasks.training_tasks import train_model
+    created = [s.snapshot_id for s in reconcile_training_snapshots(db)]
+    job = None
+    if created:
+        job = db.query(TrainingJob).filter(TrainingJob.snapshot_id == created[-1]).first()
+    if job is None:
+        latest = db.query(TrainingSnapshot).order_by(TrainingSnapshot.version.desc()).first()
+        if latest is not None and db.query(TrainingJob).filter(TrainingJob.snapshot_id == latest.snapshot_id).first() is None:
             try:
-                train_model(j_id)
-            except Exception as ex:
-                logger.exception(f"Background thread training error: {ex}")
-        t = threading.Thread(target=run_bg_training, args=(job.job_id,), daemon=True)
-        t.start()
-
-    return {
-        "message": "Training job created and queued for execution.",
+                job = create_snapshot_training_job(db, latest.snapshot_id)
+            except SnapshotJobExistsError:
+                job = db.query(TrainingJob).filter(TrainingJob.snapshot_id == latest.snapshot_id).first()
+    if job is None:
+        progress = get_training_progress(db)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(f"Dataset not ready for a new training milestone: "
+                    f"{progress['total_training_eligible_images']} training-eligible image(s), "
+                    f"next milestone at {progress['next_milestone']} "
+                    f"(threshold {progress['threshold']}). Every locked snapshot already has a job."),
+        )
+    job_id = job.job_id
+    dispatch = dispatch_pending_training_jobs(db)
+    job = db.query(TrainingJob).filter(TrainingJob.job_id == job_id).one()
+    body = public_paths({"job": job_to_dict(job), "dispatch": dispatch, "snapshots_created": created})
+    body.update({
+        "message": "Snapshot training job created; it runs on a Celery worker.",
         "job_id": job.job_id,
         "version": job.version,
         "status": job.status,
-    }
+    })
+    return body
+
+
+@router.post("/jobs/{job_id}/retry")
+def retry_training_job(
+    job_id: str,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Put a FAILED snapshot training job back in the queue (same immutable snapshot)."""
+    from app.services.training_pipeline_service import (
+        JobRetryError,
+        dispatch_pending_training_jobs,
+        job_to_dict,
+        retry_failed_snapshot_job,
+    )
+    from app.services.monitoring_service import public_paths
+    try:
+        retry_failed_snapshot_job(db, job_id)
+    except LookupError:
+        raise HTTPException(status_code=404, detail="Training job not found")
+    except JobRetryError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    dispatch = dispatch_pending_training_jobs(db)
+    job = db.query(TrainingJob).filter(TrainingJob.job_id == job_id).one()
+    return public_paths({"job": job_to_dict(job), "dispatch": dispatch})
 
 
 # ---- Model Versions ----
@@ -583,13 +623,18 @@ def list_deployments(
 def list_deployment_events(
     model_id: Optional[str] = None,
     deployment_id: Optional[str] = None,
+    include_history: bool = False,
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    """Audit trail: approvals, rejections, activation and rollback events."""
+    """Audit trail: approvals, rejections, activation and rollback events.
+    Events of archived deployments/models are history and need include_history=true."""
     from app.models.training import DeploymentEvent
     from app.services.model_deployment_service import event_to_dict
     q = db.query(DeploymentEvent)
+    if not include_history:
+        from app.services.history_scope import live_deployment_event_clause
+        q = q.filter(live_deployment_event_clause())
     if model_id:
         q = q.filter(DeploymentEvent.model_id == model_id)
     if deployment_id:
@@ -644,10 +689,12 @@ def monitoring_timeline(
     offset: int = Query(default=0, ge=0, le=800),
     source: Optional[str] = Query(default=None, pattern="^(training|deployment|evaluation)(,(training|deployment|evaluation))*$"),
     since: Optional[str] = Query(default=None, max_length=40),
+    include_history: bool = Query(default=False),
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    """Paginated, newest-first merge of training attempts, deployment audit events and evaluations."""
+    """Paginated, newest-first merge of training attempts, deployment audit events and evaluations.
+    Events of archived jobs/deployments/models are history and need include_history=true."""
     from datetime import datetime
     from app.services.monitoring_service import timeline
     since_dt = None
@@ -658,7 +705,8 @@ def monitoring_timeline(
             raise HTTPException(status_code=422, detail="since must be an ISO-8601 timestamp")
     sources = set(source.split(",")) if source else None
     try:
-        return timeline(db, limit=limit, offset=offset, sources=sources, since=since_dt)
+        return timeline(db, limit=limit, offset=offset, sources=sources, since=since_dt,
+                        include_history=include_history)
     except Exception as exc:
         import logging
         logging.getLogger("ml_routes").error("MONITORING_TIMELINE_FAILED | %s", type(exc).__name__)
@@ -790,18 +838,22 @@ def list_predictions(
     user_id: Optional[str] = Query(default=None, max_length=36),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0, le=100_000),
+    include_history: bool = Query(default=False),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Newest first. Users see only their own predictions; administrators may filter by user."""
+    """Newest first. Users see only their own predictions; administrators may filter by user.
+    Predictions of archived (deleted) images are history: administrators only, with include_history=true."""
     from app.services import prediction_service as ps
     is_admin = current_user.role == "admin"
     if user_id is not None and not is_admin:
         raise HTTPException(status_code=403, detail="Only administrators can view other users' predictions")
+    if include_history and not is_admin:
+        raise HTTPException(status_code=403, detail="Only administrators can view archived prediction history")
     owner = (user_id if is_admin else current_user.user_id)
     return ps.list_predictions(db, requested_by=owner, image_id=image_id, source=source, status=status_filter,
                                model_version_id=model_version_id, limit=limit, offset=offset,
-                               include_requester=is_admin)
+                               include_requester=is_admin, include_history=include_history)
 
 
 @router.get("/predictions/{prediction_id}")

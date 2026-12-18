@@ -86,7 +86,25 @@ def isolated_serving_paths(monkeypatch, tmp_path):
 
 
 
-def setup_permanent_image(db, user_id='testuser'):
+def scope_dataset_to(monkeypatch, *image_ids):
+    """Build the legacy dataset from exactly these governed images: other suites in the same
+    session may leave training-eligible rows whose files live elsewhere."""
+    from app.services import training_dataset_service as tds
+    original = tds.eligible_images_query
+    monkeypatch.setattr(tds, 'eligible_images_query',
+                        lambda db: original(db).filter(Image.image_id.in_(list(image_ids))))
+
+
+def release_eligibility(db, *image_ids):
+    """Undo make-eligible (setting NULL is allowed by the training gate) so later suites see no extra eligible images."""
+    ids = list(image_ids)
+    db.rollback()
+    db.query(Image).filter(Image.image_id.in_(ids)).update(
+        {Image.training_sequence: None, Image.training_eligible_at: None}, synchronize_session=False)
+    db.commit()
+
+
+def setup_permanent_image(db, user_id='testuser', eligible=False):
     unique_suffix = uuid.uuid4().hex[:8]
     actual_user_id = f'{user_id}_{unique_suffix}'
 
@@ -122,6 +140,16 @@ def setup_permanent_image(db, user_id='testuser'):
         status='permanent',
         uploaded_at=datetime.now(timezone.utc)
     )
+    if eligible:
+        # Legacy training only uses governed labels (user-confirmed, finalized, training_sequence set).
+        now = datetime.now(timezone.utc)
+        img.label_provenance = 'user_confirmed'
+        img.label_sha256 = 'a' * 64
+        img.label_fingerprint = 'b' * 64
+        img.label_finalized_by = actual_user_id
+        img.label_finalized_at = now
+        img.training_sequence = 800_000_000 + (uuid.uuid4().int % 100_000_000)
+        img.training_eligible_at = now
     db.add(img)
     db.commit()
     return img
@@ -160,7 +188,7 @@ def cleanup_dirs(isolated_serving_paths, monkeypatch, tmp_path):
         pass
 
 
-def test_process_job_success(monkeypatch):
+def test_process_job_success(monkeypatch, request):
     ensure_db_available()
     db = SessionLocal()
     # Create category
@@ -172,8 +200,11 @@ def test_process_job_success(monkeypatch):
     db.add(cat)
     db.commit()
 
-    # Create a permanent image and record
-    setup_permanent_image(db)
+    # Create a governed, training-eligible permanent image
+    img = setup_permanent_image(db, eligible=True)
+    image_id = img.image_id
+    request.addfinalizer(lambda: release_eligibility(db, image_id))
+    scope_dataset_to(monkeypatch, image_id)
 
     # Create queued job
     job = TrainingJob(version='v1', status='queued')
@@ -202,7 +233,8 @@ def test_process_job_success(monkeypatch):
     # Check ModelVersion
     mv = db.query(ModelVersion).filter(ModelVersion.job_id == job.job_id).first()
     assert mv is not None
-    assert mv.is_current is True
+    # ZWM-TRAINING-READY-01: training completion never activates a model by default.
+    assert mv.is_current is False
 
     db.close()
 

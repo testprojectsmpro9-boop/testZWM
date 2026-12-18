@@ -277,7 +277,8 @@ def _job_event_type(before, after, attempt, dispatch_changed, dispatched_now) ->
         if after == "running":
             return "claimed"
         if after == "queued":
-            return "requeued"
+            # failed -> queued only happens through an explicit administrator retry
+            return "admin_retry" if before == "failed" else "requeued"
         if after == "completed":
             return "completed"
         if after == "failed":

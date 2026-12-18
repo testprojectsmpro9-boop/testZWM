@@ -19,9 +19,11 @@ import {
 } from 'lucide-react';
 import { TopBar } from '../../components/dashboard/TopBar';
 import { useAuth } from '../../context/AuthContext';
-import { request, fetchActiveCategories } from '../../services/api';
+import { request, fetchActiveCategories, fetchImageObjectUrl, ImageFileError } from '../../services/api';
 import { annotationService } from '../../services/annotationService';
 import { PredictionFeedbackPanel, FeedbackShape } from '../../components/feedback/PredictionFeedbackPanel';
+import { BatchLabelingBar, useBatchThumbnails } from '../../components/annotation/BatchLabelingBar';
+import { uploadBatchService, BatchLabeling, SavedAnnotation } from '../../services/uploadBatchService';
 
 type AnnotationTool = 'rectangle' | 'polygon' | 'circle' | 'freehand' | 'ai_polygon' | 'select';
 
@@ -53,15 +55,62 @@ export interface ActiveCategory {
 
 const TOOL_COLORS = ['#22c55e', '#3b82f6', '#f59e0b', '#ef4444', '#8b5cf6', '#06b6d4'];
 
-export const AnnotationPage: React.FC = () => {
-  const navigate = useNavigate();
-  const location = useLocation();
-  const { refreshStats, updateStats } = useAuth();
+const imageLoadMessage = (err: unknown): string => {
+  const status = err instanceof ImageFileError ? err.status : -1;
+  if (status === 401) return 'Your session has expired. Please log in again to continue labeling.';
+  if (status === 403) return 'You do not have access to this image.';
+  if (status === 404) return 'This image is no longer available. It may have expired or been deleted.';
+  if (status === 0) return 'Unable to reach the server. Check your connection and try again.';
+  return 'Failed to load image. Please try again.';
+};
 
-  const { imageId, previewUrl: passedPreviewUrl } = (location.state || {}) as {
-    imageId?: string;
-    previewUrl?: string;
+// Saved annotations (native image pixels) as read-only canvas shapes (display pixels).
+const savedToShape = (a: SavedAnnotation, sx: number, sy: number, index: number, categories: ActiveCategory[]): AnnotationShape | null => {
+  const data = a.label_data_json || {};
+  const cat = categories.find((c) => (c.category_id || c.id) === a.category_id);
+  let type = (a.annotation_type || 'polygon') as AnnotationTool;
+  let points: Point[] = [];
+  if (type === 'circle' && typeof data.cx === 'number') {
+    points = [{ x: data.cx * sx, y: data.cy * sy }, { x: (data.cx + data.r) * sx, y: data.cy * sy }];
+  } else if (Array.isArray(data.points)) {
+    points = data.points.map((p: Point) => ({ x: p.x * sx, y: p.y * sy }));
+  }
+  if (!points.length) return null;
+  if (!['rectangle', 'polygon', 'circle', 'freehand'].includes(type)) type = 'polygon';
+  return {
+    id: `srv-${a.annotation_id}`,
+    type,
+    points,
+    label: cat ? cat.class_name || cat.name : 'Object',
+    color: TOOL_COLORS[index % TOOL_COLORS.length],
+    categoryId: a.category_id ?? undefined,
+    saved: true,
   };
+};
+
+// Block A8: batch context the page wrapper hands to the editor.
+interface BatchContext {
+  batchId: string;
+  labeling: BatchLabeling | null;
+  error: string | null;
+  thumbs: Record<string, string>;
+  refresh: () => Promise<BatchLabeling>;
+  openImage: (imageId: string) => void;
+  finish: () => void;
+}
+
+interface EditorProps {
+  imageId?: string;
+  passedPreviewUrl?: string;
+  batch?: BatchContext;
+  // Block A9: a standalone image reopened from the dashboard shows its saved annotations
+  resume?: boolean;
+  returnTo?: string;
+}
+
+const AnnotationEditor: React.FC<EditorProps> = ({ imageId, passedPreviewUrl, batch, resume, returnTo }) => {
+  const navigate = useNavigate();
+  const { refreshStats, updateStats, logout } = useAuth();
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -78,6 +127,9 @@ export const AnnotationPage: React.FC = () => {
   const [aiSegmenting, setAiSegmenting] = useState(false);
   const [savedMessage, setSavedMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  // The upload page's local preview is gone after a refresh; then the file comes from the server.
+  const [previewFailed, setPreviewFailed] = useState(false);
+  const [sessionExpired, setSessionExpired] = useState(false);
 
   // Category Selection Prompt Modal state
   const [showCategoryModal, setShowCategoryModal] = useState(false);
@@ -96,8 +148,54 @@ export const AnnotationPage: React.FC = () => {
   // Block A6.2: bumped after every AI request so the feedback panel lists the new prediction
   const [aiRunCount, setAiRunCount] = useState<number>(0);
 
+  // Block A8 batch labeling: the server summary decides the image's state. A labeled
+  // image is shown read-only; changing it goes through label revisions (A6.3).
+  const savingRef = useRef(false);
+  const batchItem = batch?.labeling?.items.find((i) => i.image_id === imageId);
+  const readOnly = batchItem?.label_state === 'labeled';
+  const dirty = annotations.some((a) => !a.saved) || currentPoints.length > 0;
+  const confirmLeave = () =>
+    !batch || !dirty || window.confirm('This image has unsaved annotations. Leave without saving them?');
+
+  useEffect(() => {
+    if (!batch || !dirty) return;
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [batch, dirty]);
+
+  // Saved annotations of a batch image are shown again (they are never re-sent).
+  const batchId = batch?.batchId;
+  const protectSaved = !!batch || !!resume;
+  useEffect(() => {
+    if ((!batchId && !resume) || !imageId || !imageLoaded || !imgDimensions.width) return;
+    let cancelled = false;
+    (batchId
+      ? uploadBatchService.getImageAnnotations(batchId, imageId)
+      : request<{ annotations: SavedAnnotation[] }>(`/users/me/images/${encodeURIComponent(imageId)}/annotations`)
+    )
+      .then(({ annotations: saved }) => {
+        if (cancelled) return;
+        const sx = imgDimensions.width / imgDimensions.naturalWidth;
+        const sy = imgDimensions.height / imgDimensions.naturalHeight;
+        const shapes = saved
+          .map((a, i) => savedToShape(a, sx, sy, i, categories))
+          .filter((s): s is AnnotationShape => s !== null);
+        setAnnotations((prev) => [...shapes, ...prev.filter((p) => !p.saved)]);
+      })
+      .catch((err) => {
+        if (!cancelled) setErrorMessage(err.message || 'Saved annotations could not be loaded.');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [batchId, resume, imageId, imageLoaded, imgDimensions.width, imgDimensions.height, imgDimensions.naturalWidth, imgDimensions.naturalHeight, categories]);
+
   const handleDeleteShape = (id: string) => {
-    setAnnotations((prev) => prev.filter((a) => a.id !== id));
+    setAnnotations((prev) => prev.filter((a) => a.id !== id || (protectSaved && !!a.saved)));
   };
 
   // Fetch active categories on mount
@@ -130,20 +228,36 @@ export const AnnotationPage: React.FC = () => {
     };
   }, []);
 
-  // Load the image from backend if no passedPreviewUrl
+  // Load the image from the backend when there is no usable local preview. The file
+  // endpoint needs the Authorization header, so it is fetched and shown as a blob: URL.
   useEffect(() => {
     if (!imageId) {
       navigate('/dashboard/upload');
       return;
     }
-    if (!passedPreviewUrl && imageId) {
-      const token = localStorage.getItem('zwm_token');
-      if (token) {
-        const apiBase = import.meta.env.VITE_API_BASE_URL || '/api';
-        setImageUrl(`${apiBase}/images/${imageId}/file?token=${token}`);
-      }
-    }
-  }, [imageId, passedPreviewUrl, navigate]);
+    if (passedPreviewUrl && !previewFailed) return;
+
+    const controller = new AbortController();
+    let objectUrl: string | null = null;
+    fetchImageObjectUrl(imageId, controller.signal)
+      .then((url) => {
+        if (controller.signal.aborted) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        objectUrl = url;
+        setImageUrl(url);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        setSessionExpired(err instanceof ImageFileError && err.status === 401);
+        setErrorMessage(imageLoadMessage(err));
+      });
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [imageId, passedPreviewUrl, previewFailed, navigate]);
 
   // Load image and draw on canvas
   useEffect(() => {
@@ -172,10 +286,14 @@ export const AnnotationPage: React.FC = () => {
       });
     };
     img.onerror = () => {
+      if (imageUrl === passedPreviewUrl && imageId) {
+        setPreviewFailed(true);
+        return;
+      }
       setErrorMessage('Failed to load image. Please go back and re-upload.');
     };
     img.src = imageUrl;
-  }, [imageUrl]);
+  }, [imageUrl, passedPreviewUrl, imageId]);
 
   // Redraw canvas whenever annotations or current drawing changes
   const redrawCanvas = useCallback(() => {
@@ -321,7 +439,7 @@ export const AnnotationPage: React.FC = () => {
   }
 
   const handleMouseDown = (e: React.MouseEvent) => {
-    if (activeTool === 'select' || aiSegmenting) return;
+    if (activeTool === 'select' || aiSegmenting || readOnly) return;
     const pt = getCanvasCoords(e);
 
     if (activeTool === 'ai_polygon') {
@@ -432,7 +550,7 @@ export const AnnotationPage: React.FC = () => {
 
   // AI Full Image Auto-Segment Handler
   const handleAISegmentAll = async () => {
-    if (!imageId || aiSegmenting) return;
+    if (!imageId || aiSegmenting || readOnly) return;
     setAiSegmenting(true);
     setErrorMessage(null);
     setSavedMessage(null);
@@ -512,28 +630,32 @@ export const AnnotationPage: React.FC = () => {
   }
 
   const handleUndo = () => {
-    setAnnotations(prev => prev.slice(0, -1));
+    setAnnotations(prev => (protectSaved && prev.length && prev[prev.length - 1].saved ? prev : prev.slice(0, -1)));
     setCurrentPoints([]);
     setIsDrawing(false);
   };
 
   const handleDeleteAnnotation = (id: string) => {
-    setAnnotations(prev => prev.filter(a => a.id !== id));
+    setAnnotations(prev => prev.filter(a => a.id !== id || (protectSaved && !!a.saved)));
   };
 
-  const handleSave = async () => {
+  // Saves the unsaved shapes, then finalizes the image. Resolves true only after the
+  // backend confirmed both; shapes already sent are marked saved and never re-sent.
+  const saveCurrentImage = async (): Promise<boolean> => {
+    if (savingRef.current) return false;
     if (annotations.length === 0) {
       setErrorMessage('Please draw or segment at least one object before saving.');
-      return;
+      return false;
     }
 
     // Check if all annotations have a valid category class selected
     const missingClass = annotations.some(a => !a.categoryId);
     if (missingClass) {
       setErrorMessage('Please select a waste category/class for all annotations.');
-      return;
+      return false;
     }
 
+    savingRef.current = true;
     setSaving(true);
     setErrorMessage(null);
     setSavedMessage(null);
@@ -584,16 +706,67 @@ export const AnnotationPage: React.FC = () => {
       await request(`/annotations/image/${imageId}/finalize`, { method: 'POST' });
 
       await refreshStats();
-      setSavedMessage('Annotations successfully saved! +15 points awarded to your profile & top bar. 🎉');
-
-      // Auto redirect to user dashboard
-      setTimeout(() => {
-        navigate('/dashboard');
-      }, 2000);
+      return true;
     } catch (err: any) {
       setErrorMessage(err.message || 'Failed to save annotations. Please try again.');
+      return false;
     } finally {
+      savingRef.current = false;
       setSaving(false);
+    }
+  };
+
+  const handleSave = async () => {
+    if (!(await saveCurrentImage())) return;
+    setSavedMessage('Annotations successfully saved! +15 points awarded to your profile & top bar. 🎉');
+
+    // Auto redirect to user dashboard
+    setTimeout(() => {
+      navigate('/dashboard');
+    }, 2000);
+  };
+
+  // Block A8 navigation. Labelable = uploaded images in stored order; the next image
+  // is chosen from the summary the server returns after the save.
+  const labelableIds = (summary: BatchLabeling | null) =>
+    (summary?.items ?? []).filter((i) => i.label_state !== 'unavailable' && i.image_id).map((i) => i.image_id as string);
+
+  const goToImage = (id: string) => {
+    if (!batch || id === imageId || savingRef.current || !confirmLeave()) return;
+    batch.openImage(id);
+  };
+
+  const handlePrevious = () => {
+    const ids = labelableIds(batch?.labeling ?? null);
+    const i = imageId ? ids.indexOf(imageId) : -1;
+    if (i > 0) goToImage(ids[i - 1]);
+  };
+
+  const handleAdvance = async () => {
+    if (!batch || !imageId) return;
+    if (readOnly && !confirmLeave()) return;
+    if (!readOnly && !(await saveCurrentImage())) return;    // stay on this image on any failure
+    let summary: BatchLabeling;
+    try {
+      summary = await batch.refresh();
+    } catch (err: any) {
+      setErrorMessage(`Saved, but the batch could not be reloaded: ${err.message || 'please try again.'}`);
+      return;
+    }
+    const ids = labelableIds(summary);
+    const i = ids.indexOf(imageId);
+    if (i >= 0 && i < ids.length - 1) {
+      batch.openImage(ids[i + 1]);
+    } else if (summary.labeling_complete) {
+      batch.finish();
+    } else {
+      const left = summary.labelable_count - summary.labeled_count;
+      setSavedMessage(null);
+      setErrorMessage(
+        left > 0
+          ? `${left} image${left === 1 ? '' : 's'} in this batch still need${left === 1 ? 's' : ''} labeling. Select ${left === 1 ? 'it' : 'them'} in the queue above.`
+          : 'Some images in this batch have not finished uploading yet.'
+      );
     }
   };  const tools: { id: AnnotationTool; label: string; icon: React.ReactNode; isAi?: boolean }[] = [
     { id: 'ai_polygon', label: 'AI Polygon Mode', icon: <Sparkles size={17} />, isAi: true },
@@ -656,7 +829,7 @@ export const AnnotationPage: React.FC = () => {
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexShrink: 1, minWidth: 0 }}>
           <button
-            onClick={() => navigate('/dashboard/upload')}
+            onClick={() => confirmLeave() && navigate(returnTo || '/dashboard/upload')}
             className="tool-btn-hover"
             style={{
               backgroundColor: 'rgba(51, 65, 85, 0.5)',
@@ -840,6 +1013,7 @@ export const AnnotationPage: React.FC = () => {
             </select>
           </div>
 
+          {!batch && (
           <button
             onClick={handleSave}
             disabled={saving || annotations.length === 0}
@@ -874,8 +1048,32 @@ export const AnnotationPage: React.FC = () => {
               </>
             )}
           </button>
+          )}
         </div>
       </header>
+
+      {batch && (
+        <BatchLabelingBar
+          labeling={batch.labeling}
+          error={batch.error}
+          thumbs={batch.thumbs}
+          currentImageId={imageId}
+          saving={saving}
+          readOnly={readOnly}
+          onSelect={goToImage}
+          onPrevious={handlePrevious}
+          onAdvance={handleAdvance}
+        />
+      )}
+      {readOnly && (
+        <div
+          data-testid="labeled-notice"
+          style={{ backgroundColor: '#14532d', color: '#dcfce7', padding: '8px 24px', fontSize: '0.85rem', fontWeight: 600, flexShrink: 0 }}
+        >
+          This image is already labeled{batchItem?.awaiting_review ? ' and awaiting review' : ''}. Its saved label is
+          shown read-only; changes to a finalized label go through a label revision.
+        </div>
+      )}
 
       {/* Messages Banner */}
       {(savedMessage || errorMessage) && (
@@ -996,6 +1194,18 @@ export const AnnotationPage: React.FC = () => {
         ) : (
           <div style={{ textAlign: 'center', color: '#94a3b8' }}>
             {errorMessage ? <p style={{ color: '#ef4444' }}>{errorMessage}</p> : <p>Loading canvas workspace...</p>}
+            {sessionExpired && (
+              <button
+                type="button"
+                onClick={() => {
+                  logout();
+                  navigate('/login');
+                }}
+                style={{ marginTop: 12, padding: '8px 18px', borderRadius: 8, border: 'none', background: '#22c55e', color: '#fff', fontWeight: 600, cursor: 'pointer' }}
+              >
+                Log in again
+              </button>
+            )}
           </div>
         )}
 
@@ -1128,6 +1338,9 @@ export const AnnotationPage: React.FC = () => {
                           ({ann.type.replace('_polygon', '')})
                         </span>
                       </div>
+                      {protectSaved && ann.saved ? (
+                        <span style={{ fontSize: '0.68rem', color: '#22c55e', fontWeight: 700 }}>Saved</span>
+                      ) : (
                       <button
                         onClick={() => handleDeleteShape(ann.id)}
                         style={{ background: 'none', border: 'none', color: '#ef4444', cursor: 'pointer', padding: '2px' }}
@@ -1135,6 +1348,7 @@ export const AnnotationPage: React.FC = () => {
                       >
                         <Trash2 size={13} />
                       </button>
+                      )}
                     </div>
                   ))
                 )}
@@ -1281,5 +1495,59 @@ export const AnnotationPage: React.FC = () => {
         </div>
       )}
     </div>
+  );
+};
+
+// Block A8: the page keeps the batch queue; the editor is remounted for every image,
+// so drawing state is always image-specific while the queue stays loaded.
+export const AnnotationPage: React.FC = () => {
+  const navigate = useNavigate();
+  const location = useLocation();
+  const { imageId, previewUrl, batchId, resume, returnTo } = (location.state || {}) as {
+    imageId?: string;
+    previewUrl?: string;
+    batchId?: string;
+    resume?: boolean;
+    returnTo?: string;
+  };
+
+  const [labeling, setLabeling] = useState<BatchLabeling | null>(null);
+  const [labelingError, setLabelingError] = useState<string | null>(null);
+  const thumbs = useBatchThumbnails(labeling);
+
+  const refresh = useCallback(async () => {
+    const summary = await uploadBatchService.getLabeling(batchId as string);
+    setLabeling(summary);
+    setLabelingError(null);
+    return summary;
+  }, [batchId]);
+
+  useEffect(() => {
+    if (!batchId) return;
+    refresh().catch((err) => setLabelingError(err.message || 'This batch could not be loaded.'));
+  }, [batchId, refresh]);
+
+  const batch: BatchContext | undefined = batchId
+    ? {
+        batchId,
+        labeling,
+        error: labelingError,
+        thumbs,
+        refresh,
+        openImage: (id: string) =>
+          navigate('/dashboard/annotate', { replace: true, state: { imageId: id, batchId, returnTo } }),
+        finish: () => navigate('/dashboard/labeling-complete', { state: { batchId } }),
+      }
+    : undefined;
+
+  return (
+    <AnnotationEditor
+      key={imageId || 'none'}
+      imageId={imageId}
+      passedPreviewUrl={previewUrl}
+      batch={batch}
+      resume={resume}
+      returnTo={returnTo}
+    />
   );
 };

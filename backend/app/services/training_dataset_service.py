@@ -464,6 +464,10 @@ def annotation_append_block_reason(db: Session, image: Image) -> Optional[str]:
         return "Image is locked in a training snapshot; new annotations cannot be added"
     if image.training_sequence is not None:
         return "Image labeling is finalized; its annotation set is frozen"
+    if image.status == "rejected":
+        # An administrator rejected this upload; labeling it would reset its status
+        # and let it reach the training set (ZWM-TRAINING-READY-01).
+        return "Image was rejected by an administrator and cannot be labeled"
     return None
 
 
@@ -883,6 +887,8 @@ def finalize_image_labeling(
     finalized_by = finalized_by or image.user_id
     if image.training_sequence is not None:
         return _already(image)
+    if image.status == "rejected":
+        raise LabelingFinalizationError("image_rejected")
     if _finalized_revision_is_current(db, image):
         # Unchanged revision finalized earlier (e.g. while review was mandatory):
         # grant it now if it is a user-confirmed human label; otherwise it waits.

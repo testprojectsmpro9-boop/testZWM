@@ -90,6 +90,7 @@ def test_image_approval_and_automatic_rewards(client, admin_auth, db):
         txs = db.query(RewardTransaction).filter(RewardTransaction.user_id == user_id).all()
         for t in txs:
             db.delete(t)
+        db.flush()          # reward rows reference the image (FK): remove them first
         db.delete(img)
         db.delete(user)
         db.delete(cat)
@@ -203,7 +204,8 @@ def test_advanced_analytics_and_date_filtering(client, admin_auth, db):
         r_filtered = client.get(
             "/api/admin/analytics/details",
             headers=admin_auth["headers"],
-            params={"start_date": "2026-08-15"}
+            # Bounded window: other tests in the session upload images "today".
+            params={"start_date": "2026-08-15", "end_date": "2026-08-31"}
         )
         assert r_filtered.status_code == 200
         data_filtered = r_filtered.json()

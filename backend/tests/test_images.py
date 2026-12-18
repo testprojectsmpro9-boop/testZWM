@@ -21,10 +21,10 @@ class TestImageUpload:
             headers=user_auth["headers"],
             files={"file": ("small.jpg", small_image_file, "image/jpeg")},
         )
-        assert r.status_code == 201
-        data = r.json()
-        assert data["status"] == "rejected"
-        assert data["validation"]["valid"] is False
+        # Block A7.1 contract: an image that fails validation is refused (400) and no
+        # image row or file is kept (previously 201 with status 'rejected').
+        assert r.status_code == 400
+        assert r.json()["detail"]
 
     def test_upload_invalid_extension(self, client, user_auth):
         from io import BytesIO

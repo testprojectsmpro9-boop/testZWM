@@ -12,6 +12,7 @@ import { DashboardLayout } from './components/dashboard/DashboardLayout';
 import { DashboardPage } from './pages/Dashboard/DashboardPage';
 import { UploadPage } from './pages/Dashboard/UploadPage';
 import { AnnotationPage } from './pages/Dashboard/AnnotationPage';
+import { LabelingCompletePage } from './pages/Dashboard/LabelingCompletePage';
 import { ProfilePage } from './pages/Dashboard/ProfilePage';
 import { LandingPage } from './pages/Landing/LandingPage';
 import { AboutPage } from './pages/About/AboutPage';
@@ -92,6 +93,16 @@ export const App: React.FC = () => {
               <UserProtectedRoute>
                 <DashboardLayout>
                   <AnnotationPage />
+                </DashboardLayout>
+              </UserProtectedRoute>
+            }
+          />
+          <Route
+            path="/dashboard/labeling-complete"
+            element={
+              <UserProtectedRoute>
+                <DashboardLayout>
+                  <LabelingCompletePage />
                 </DashboardLayout>
               </UserProtectedRoute>
             }

@@ -22,6 +22,7 @@ import {
   triggerTrainingJob
 } from '../services/api';
 import CountUp from '../components/CountUp';
+import LabelingOverview from '../components/LabelingOverview';
 import useInView from '../hooks/useInView';
 
 // Animated count helper specifically for SVG <text> nodes
@@ -322,6 +323,9 @@ const DashboardView = ({ analytics, categoriesList = [], refreshData, setActiveT
           Monitor your waste dataset, validation activity, and AI training readiness.
         </p>
       </div>
+
+      {/* Block A9: labeling & training lifecycle cards */}
+      <LabelingOverview />
 
       {/* 5 KPI Metric Cards Row (With Scroll CountUp Animations) */}
       <div className="dashboard-card" style={{ display: 'flex', justifyContent: 'space-between', padding: '20px 26px', alignItems: 'center', backgroundColor: '#fdfaf5', marginBottom: '24px', flexWrap: 'wrap', gap: '16px' }}>

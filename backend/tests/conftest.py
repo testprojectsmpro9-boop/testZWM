@@ -32,7 +32,8 @@ for _name, _rel in (("UPLOAD_FOLDER", "uploads"), ("YOLO_MODEL_PATH", os.path.jo
                     ("TRAINING_DATASETS_DIR", os.path.join("worker", "snapshot_datasets")),
                     ("CANDIDATE_MODELS_DIR", os.path.join("models", "candidates")),
                     ("EVALUATION_DIR", os.path.join("worker", "evaluations")),
-                    ("DEPLOYED_MODELS_DIR", os.path.join("models", "deployed"))):
+                    ("DEPLOYED_MODELS_DIR", os.path.join("models", "deployed")),
+                    ("TRAINING_RUNS_DIR", os.path.join("runs", "zwm_training"))):
     os.environ[_name] = os.path.join(_TEST_FS_ROOT, _rel)
 os.makedirs(os.path.join(_TEST_FS_ROOT, "models"), exist_ok=True)
 # A5.1: a per-session bootstrap administrator (no built-in default credentials exist)
@@ -163,6 +164,15 @@ def reset_test_data():
 def client():
     """FastAPI test client."""
     return TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _reset_upload_rate_limit():
+    """Block A7.1: uploads are rate limited per user and user_auth is session-scoped,
+    so each test starts with an empty upload window."""
+    from app.dependencies.upload_rate_limit import reset_upload_rate_limits
+    reset_upload_rate_limits()
+    yield
 
 
 @pytest.fixture(scope="session")

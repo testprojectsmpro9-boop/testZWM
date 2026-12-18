@@ -14,13 +14,26 @@ import { Button } from '../../components/common/Button';
 import { TopBar } from '../../components/dashboard/TopBar';
 import { useAuth } from '../../context/AuthContext';
 import { imageService } from '../../services/imageService';
+import { uploadBatchService, UploadBatch } from '../../services/uploadBatchService';
+import { BatchUploadPanel, BatchSource } from '../../components/upload/BatchUploadPanel';
+
+const MAX_FILE_BYTES = 10 * 1024 * 1024;
+const MAX_BATCH_FILES = 50;
+const VALID_TYPES = ['image/jpeg', 'image/png', 'image/jpg', 'image/webp'];
 
 export const UploadPage: React.FC = () => {
   const navigate = useNavigate();
   const { stats, updateStats, refreshStats } = useAuth();
 
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  // Block A7.1 Part 2: one or more selected files. Exactly one keeps the original
+  // single-image flow (upload, then annotate); two or more run as a persistent batch.
+  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const [previewUrls, setPreviewUrls] = useState<string[]>([]);
+  const [skipped, setSkipped] = useState<string[]>([]);
+  const [batchSource, setBatchSource] = useState<BatchSource | null>(null);
+  const [openBatches, setOpenBatches] = useState<UploadBatch[]>([]);
+  const selectedFile = selectedFiles.length === 1 ? selectedFiles[0] : null;
+  const previewUrl = selectedFiles.length === 1 ? previewUrls[0] ?? null : null;
   const [isDragging, setIsDragging] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -41,6 +54,32 @@ export const UploadPage: React.FC = () => {
       }
     };
   }, []);
+
+  // Unfinished batches live on the server, so they survive a refresh, a new login or
+  // another device (A7.1 Part 2).
+  const loadOpenBatches = () => {
+    uploadBatchService
+      .listOpenBatches()
+      .then((res) => setOpenBatches(res.batches.filter((b) => (b.counts.pending || 0) + (b.counts.failed || 0) > 0)))
+      .catch(() => setOpenBatches([]));
+  };
+  useEffect(loadOpenBatches, []);
+
+  // Block A8: uploaded batches whose images are not all labeled yet (server state).
+  const [labelingBatches, setLabelingBatches] = useState<UploadBatch[]>([]);
+  const loadLabelingBatches = () => {
+    uploadBatchService
+      .listLabelingPending()
+      .then((res) => setLabelingBatches(res.batches))
+      .catch(() => setLabelingBatches([]));
+  };
+  useEffect(loadLabelingBatches, []);
+
+  const previewUrlsRef = useRef<string[]>([]);
+  useEffect(() => {
+    previewUrlsRef.current = previewUrls;
+  }, [previewUrls]);
+  useEffect(() => () => previewUrlsRef.current.forEach((u) => URL.revokeObjectURL(u)), []);
 
   const startCamera = async () => {
     setErrorMessage(null);
@@ -94,25 +133,64 @@ export const UploadPage: React.FC = () => {
     }
   };
 
-  const handleFileSelect = (file: File) => {
+  // Each file is checked on its own; invalid ones are listed and left out.
+  const handleFilesSelect = (incoming: File[]) => {
     setErrorMessage(null);
-
-    // Validate size (10MB)
-    if (file.size > 10 * 1024 * 1024) {
-      setErrorMessage('File size exceeds 10MB limit. Please choose a smaller image.');
+    const accepted: File[] = [];
+    const rejected: string[] = [];
+    for (const file of incoming) {
+      if (!VALID_TYPES.includes(file.type)) {
+        rejected.push(`${file.name}: invalid format (JPG, PNG or WEBP only)`);
+      } else if (file.size > MAX_FILE_BYTES) {
+        rejected.push(`${file.name}: larger than 10MB`);
+      } else if (selectedFiles.length + accepted.length >= MAX_BATCH_FILES) {
+        rejected.push(`${file.name}: at most ${MAX_BATCH_FILES} images per upload`);
+      } else {
+        accepted.push(file);
+      }
+    }
+    if (incoming.length === 1 && rejected.length === 1 && selectedFiles.length === 0) {
+      // keep the original single-file messages
+      setErrorMessage(
+        incoming[0].size > MAX_FILE_BYTES && VALID_TYPES.includes(incoming[0].type)
+          ? 'File size exceeds 10MB limit. Please choose a smaller image.'
+          : 'Invalid file format. Please upload JPG, PNG, or WEBP images only.'
+      );
       return;
     }
-
-    // Validate type (Images only)
-    const validTypes = ['image/jpeg', 'image/png', 'image/jpg', 'image/webp'];
-    if (!validTypes.includes(file.type)) {
-      setErrorMessage('Invalid file format. Please upload JPG, PNG, or WEBP images only.');
-      return;
+    setSkipped(rejected);
+    if (accepted.length) {
+      setSelectedFiles((prev) => [...prev, ...accepted]);
+      setPreviewUrls((prev) => [...prev, ...accepted.map((f) => URL.createObjectURL(f))]);
     }
+  };
 
-    setSelectedFile(file);
-    const objectUrl = URL.createObjectURL(file);
-    setPreviewUrl(objectUrl);
+  const handleFileSelect = (file: File) => handleFilesSelect([file]);
+
+  const removeFile = (index: number) => {
+    URL.revokeObjectURL(previewUrls[index]);
+    setSelectedFiles((prev) => prev.filter((_, i) => i !== index));
+    setPreviewUrls((prev) => prev.filter((_, i) => i !== index));
+  };
+
+  const startBatch = () => {
+    setErrorMessage(null);
+    setBatchSource({ kind: 'new', files: selectedFiles });
+  };
+
+  const closeBatchPanel = () => {
+    setBatchSource(null);
+    handleClear();
+    loadOpenBatches();
+    loadLabelingBatches();
+  };
+
+  const discardOpenBatch = async (batchId: string) => {
+    try {
+      await uploadBatchService.closeBatch(batchId);
+    } finally {
+      loadOpenBatches();
+    }
   };
 
   const handleDragOver = (e: React.DragEvent) => {
@@ -127,17 +205,16 @@ export const UploadPage: React.FC = () => {
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragging(false);
-    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-      handleFileSelect(e.dataTransfer.files[0]);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      handleFilesSelect(Array.from(e.dataTransfer.files));
     }
   };
 
   const handleClear = () => {
-    setSelectedFile(null);
-    if (previewUrl) {
-      URL.revokeObjectURL(previewUrl);
-    }
-    setPreviewUrl(null);
+    previewUrls.forEach((u) => URL.revokeObjectURL(u));
+    setSelectedFiles([]);
+    setPreviewUrls([]);
+    setSkipped([]);
     setErrorMessage(null);
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
@@ -163,6 +240,9 @@ export const UploadPage: React.FC = () => {
         });
       }
       refreshStats();
+
+      // The annotation page shows this preview, so the unmount cleanup must not revoke it.
+      previewUrlsRef.current = previewUrlsRef.current.filter((u) => u !== previewUrl);
 
       // Navigate to annotation page with image_id
       navigate('/dashboard/annotate', {
@@ -208,7 +288,82 @@ export const UploadPage: React.FC = () => {
         <TopBar />
       </div>
 
-      {/* Main Upload Clean Centered Card */}
+      {/* A7.1 Part 2: unfinished batches recovered from the server */}
+      {!batchSource && openBatches.length > 0 && (
+        <div
+          data-testid="recovery-banner"
+          style={{
+            background: '#fffbeb',
+            border: '1px solid #fde68a',
+            borderRadius: 'var(--radius-lg)',
+            padding: '16px 20px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '10px',
+            width: '100%',
+          }}
+        >
+          {openBatches.slice(0, 3).map((b) => (
+            <div key={b.batch_id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+              <span style={{ color: '#92400e', fontSize: '0.92rem' }}>
+                Unfinished upload from {new Date(b.created_at).toLocaleString()}: {b.counts.uploaded} of {b.expected_count} uploaded
+                {b.counts.failed ? `, ${b.counts.failed} failed` : ''}.
+              </span>
+              <div style={{ display: 'flex', gap: '8px' }}>
+                <Button variant="primary" size="sm" style={{ background: 'linear-gradient(135deg, #16a34a 0%, #15803d 100%)', color: '#ffffff', border: 'none' }} onClick={() => setBatchSource({ kind: 'resume', batchId: b.batch_id })}>
+                  Resume
+                </Button>
+                <Button variant="secondary" size="sm" style={{ background: '#ffffff', color: '#92400e', border: '1px solid #fde68a' }} onClick={() => discardOpenBatch(b.batch_id)}>
+                  Discard
+                </Button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Block A8: uploaded images that still need labels (independent of upload completion) */}
+      {!batchSource && labelingBatches.length > 0 && (
+        <div
+          data-testid="labeling-banner"
+          style={{
+            background: '#f0fdf4',
+            border: '1px solid #bbf7d0',
+            borderRadius: 'var(--radius-lg)',
+            padding: '16px 20px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '10px',
+            width: '100%',
+          }}
+        >
+          {labelingBatches.slice(0, 3).map((b) => (
+            <div key={b.batch_id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+              <span style={{ color: '#166534', fontSize: '0.92rem' }}>
+                Images from {new Date(b.created_at).toLocaleString()} still need labels: {b.labeling?.labeled_count ?? 0} of{' '}
+                {b.labeling?.labelable_count ?? 0} labeled.
+              </span>
+              <Button
+                variant="primary"
+                size="sm"
+                style={{ background: 'linear-gradient(135deg, #16a34a 0%, #15803d 100%)', color: '#ffffff', border: 'none' }}
+                onClick={() =>
+                  navigate('/dashboard/annotate', {
+                    state: { imageId: b.labeling?.first_pending_image_id, batchId: b.batch_id },
+                  })
+                }
+              >
+                Continue labeling
+              </Button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {batchSource ? (
+        <BatchUploadPanel source={batchSource} onFinished={refreshStats} onClose={closeBatchPanel} />
+      ) : (
+      /* Main Upload Clean Centered Card */
       <div
         style={{
           background: '#ffffff',
@@ -226,8 +381,20 @@ export const UploadPage: React.FC = () => {
         <h3 style={{ fontSize: '1.25rem', fontWeight: 700, color: 'var(--neutral-800)', margin: 0, textAlign: 'center' }}>
           Select or Capture Image
         </h3>
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          accept="image/png,image/jpeg,image/jpg,image/webp"
+          style={{ display: 'none' }}
+          data-testid="upload-file-input"
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0) handleFilesSelect(Array.from(e.target.files));
+            e.target.value = '';
+          }}
+        />
 
-        {!previewUrl ? (
+        {selectedFiles.length === 0 ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '20px', width: '100%' }}>
             {/* Drag & Drop Zone */}
             <div
@@ -250,13 +417,6 @@ export const UploadPage: React.FC = () => {
                 minHeight: '260px',
               }}
             >
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="image/png,image/jpeg,image/jpg,image/webp"
-                style={{ display: 'none' }}
-                onChange={(e) => e.target.files?.[0] && handleFileSelect(e.target.files[0])}
-              />
               <div
                 style={{
                   width: '72px',
@@ -273,13 +433,13 @@ export const UploadPage: React.FC = () => {
                 <UploadCloud size={36} />
               </div>
               <p style={{ fontSize: '1.15rem', fontWeight: 700, color: 'var(--neutral-800)' }}>
-                Drag and drop your image here
+                Drag and drop your images here
               </p>
               <p style={{ fontSize: '0.92rem', color: 'var(--neutral-500)', marginTop: '4px' }}>
                 or <span style={{ color: 'var(--primary-600)', fontWeight: 600 }}>browse files</span> from your computer
               </p>
               <p style={{ fontSize: '0.78rem', color: 'var(--neutral-400)', marginTop: '12px' }}>
-                Supports JPG, PNG, WEBP images only (Max 10MB)
+                Supports JPG, PNG, WEBP images only (Max 10MB each, up to {MAX_BATCH_FILES} at once)
               </p>
             </div>
 
@@ -362,7 +522,7 @@ export const UploadPage: React.FC = () => {
               </button>
             </div>
           </div>
-        ) : (
+        ) : selectedFiles.length === 1 ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '20px', alignItems: 'center', width: '100%' }}>
             {/* Image Preview Container */}
             <div
@@ -381,7 +541,7 @@ export const UploadPage: React.FC = () => {
               }}
             >
               <img
-                src={previewUrl}
+                src={previewUrl ?? undefined}
                 alt="Selected preview"
                 style={{ width: '100%', maxHeight: '450px', objectFit: 'contain' }}
               />
@@ -486,6 +646,58 @@ export const UploadPage: React.FC = () => {
               </Button>
             </div>
           </div>
+        ) : (
+          <div data-testid="multi-selection" style={{ display: 'flex', flexDirection: 'column', gap: '16px', width: '100%' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(140px, 1fr))', gap: '12px' }}>
+              {selectedFiles.map((f, i) => (
+                <div
+                  key={`${f.name}-${f.size}-${i}`}
+                  data-testid={`selected-${i}`}
+                  style={{ position: 'relative', borderRadius: '12px', overflow: 'hidden', border: '1px solid #e2e8f0', background: '#f8fafc' }}
+                >
+                  <img src={previewUrls[i]} alt={f.name} style={{ width: '100%', height: '110px', objectFit: 'cover', display: 'block' }} />
+                  <div style={{ padding: '6px 8px', fontSize: '0.75rem', color: 'var(--neutral-700)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {f.name}
+                  </div>
+                  <button
+                    type="button"
+                    aria-label={`Remove ${f.name}`}
+                    onClick={() => removeFile(i)}
+                    style={{
+                      position: 'absolute', top: '6px', right: '6px', width: '26px', height: '26px', borderRadius: '50%',
+                      border: 'none', background: 'rgba(15, 23, 42, 0.8)', color: '#ffffff', display: 'flex',
+                      alignItems: 'center', justifyContent: 'center', cursor: 'pointer',
+                    }}
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+              ))}
+            </div>
+            <div style={{ display: 'flex', gap: '12px', justifyContent: 'center', flexWrap: 'wrap' }}>
+              <Button
+                variant="primary"
+                size="lg"
+                onClick={startBatch}
+                leftIcon={<UploadCloud size={22} color="#ffffff" />}
+                style={{ borderRadius: '30px', fontWeight: 700, background: 'linear-gradient(135deg, #16a34a 0%, #15803d 100%)', color: '#ffffff', border: 'none' }}
+              >
+                Upload {selectedFiles.length} images
+              </Button>
+              <Button variant="secondary" size="md" onClick={() => fileInputRef.current?.click()} leftIcon={<FolderOpen size={18} color="#475569" />}>
+                Add more images
+              </Button>
+              <Button variant="secondary" size="md" onClick={handleClear}>
+                Clear selection
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {skipped.length > 0 && (
+          <div data-testid="skipped-files" style={{ fontSize: '0.85rem', color: '#b45309', maxWidth: '700px', margin: '0 auto', width: '100%' }}>
+            Not added: {skipped.join('; ')}
+          </div>
         )}
 
         {errorMessage && (
@@ -510,6 +722,7 @@ export const UploadPage: React.FC = () => {
           </div>
         )}
       </div>
+      )}
 
       {/* Info Card */}
       <div

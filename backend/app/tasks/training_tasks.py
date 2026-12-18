@@ -25,6 +25,9 @@ from worker.training_worker import (
 
 logger = logging.getLogger("celery_training")
 
+# Transient infrastructure errors: the legacy task retries these through Celery.
+_TRANSIENT = (OperationalError, ConnectionError, TimeoutError)
+
 def _mark_job_failed(db, job, error_msg: str):
     """Safely mark a job as failed and write error metadata."""
     try:
@@ -104,6 +107,8 @@ def train_model(self, training_job_id: str):
         
         try:
             data_yaml, nc, names = build_dataset_from_permanent(dataset_dir)
+        except _TRANSIENT:
+            raise  # handled by the outer transient-error branch (Celery retry)
         except Exception as e:
             logger.exception(f"celery_training: Dataset preparation failed for job {training_job_id}")
             _mark_job_failed(db, job, f"Dataset preparation failed: {str(e)}")
@@ -115,6 +120,8 @@ def train_model(self, training_job_id: str):
         
         try:
             best_pt, metrics = run_ultralytics_training(data_yaml, run_name)
+        except _TRANSIENT:
+            raise
         except Exception as e:
             logger.exception(f"celery_training: YOLO training crashed for job {training_job_id}")
             _mark_job_failed(db, job, f"Training process crashed: {str(e)}")
@@ -187,9 +194,22 @@ def train_model(self, training_job_id: str):
             
         return f"Job {training_job_id} completed successfully (activation: {activation})"
         
-    except (OperationalError, ConnectionError, TimeoutError) as exc:
+    except _TRANSIENT as exc:
         logger.warning(f"celery_training: Retrying job {training_job_id} due to transient error: {exc}", extra={"job_id": training_job_id, "status": "retrying"})
         db.rollback()
+        # Hand the job back to the queue state so the retried delivery can claim it
+        # (it only claims 'queued' jobs); otherwise a retry would just be skipped.
+        try:
+            requeue_db = SessionLocal()
+            try:
+                requeue_db.query(TrainingJob).filter(
+                    TrainingJob.job_id == training_job_id, TrainingJob.status == "running"
+                ).update({"status": "queued"}, synchronize_session=False)
+                requeue_db.commit()
+            finally:
+                requeue_db.close()
+        except Exception:
+            logger.exception("celery_training: could not re-queue job %s before retry", training_job_id)
         try:
             raise self.retry(exc=exc)
         except MaxRetriesExceededError as max_exc:

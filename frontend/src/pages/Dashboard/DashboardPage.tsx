@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { TopBar } from '../../components/dashboard/TopBar';
 import { WorkflowSteps } from '../../components/dashboard/WorkflowSteps';
 import { StatCard } from '../../components/dashboard/StatCard';
 import { CardLeafWatermark } from '../../assets/icons/LeafAccents';
-import { userService, UserDashboardData } from '../../services/userService';
+import { userService, UserDashboardData, LabelingSummary } from '../../services/userService';
+import { PendingImagesPanel } from '../../components/dashboard/PendingImagesPanel';
+import { openForLabeling } from '../../utils/labelingNav';
 import { useAuth } from '../../context/AuthContext';
 
 export const DashboardPage: React.FC = () => {
@@ -13,10 +15,23 @@ export const DashboardPage: React.FC = () => {
   const [dashboardData, setDashboardData] = useState<UserDashboardData | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  // Block A9: labeling cards (shown as "Not Available" if they cannot be loaded)
+  const [summary, setSummary] = useState<LabelingSummary | null>(null);
+  const [summaryError, setSummaryError] = useState(false);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const showPending = searchParams.get('view') === 'pending';
+  const togglePending = () => setSearchParams(showPending ? {} : { view: 'pending' });
 
   const fetchDashboard = async () => {
     setIsLoading(true);
     setError(null);
+    userService
+      .getLabelingSummary()
+      .then((s) => {
+        setSummary(s);
+        setSummaryError(false);
+      })
+      .catch(() => setSummaryError(true));
     try {
       const data = await userService.getDashboard();
       setDashboardData(data);
@@ -71,6 +86,8 @@ export const DashboardPage: React.FC = () => {
       </div>
     );
   }
+
+  const metric = (v: number | undefined) => (summaryError ? 'Not Available' : v ?? '…');
 
   const userName = dashboardData?.user.full_name?.split(' ')[0] || dashboardData?.user.email || 'User';
 
@@ -142,62 +159,76 @@ export const DashboardPage: React.FC = () => {
         <p className="upload-hero-formats">JPG, PNG, JPEG up to 10MB</p>
       </section>
 
-      {/* 4. STATISTICS SECTION: Three Statistic Cards */}
-      <section className="stats-grid">
-        {/* Card 1: Total Submissions */}
+      {/* 4. STATISTICS SECTION (Block A9): labeling lifecycle cards */}
+      <section className="stats-grid stats-grid-4" data-testid="user-labeling-cards">
         <StatCard
+          testId="card-total"
           icon={
             <svg width="30" height="30" viewBox="0 0 28 28" fill="none" xmlns="http://www.w3.org/2000/svg">
               <rect x="3.5" y="4.5" width="21" height="19" rx="4" stroke="#317827" strokeWidth="2.2" />
               <circle cx="9" cy="9.5" r="2" fill="#317827" />
-              <path
-                d="M24 18 L18.5 12.5 L7.5 23.5"
-                stroke="#317827"
-                strokeWidth="2.2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-              <path
-                d="M13.5 17.5 L16.5 14.5 L23.5 21.5"
-                stroke="#317827"
-                strokeWidth="2.2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
+              <path d="M24 18 L18.5 12.5 L7.5 23.5" stroke="#317827" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
           }
-          title="Total Submissions"
-          value={dashboardData?.stats.total_submissions ?? 0}
-          subtext="All waste images uploaded"
-          infoDetail="Real-time count of total submissions by your account from database."
+          title="Total Images"
+          value={metric(summary?.total_images)}
+          subtext="All images you uploaded"
+          infoDetail="Every image the server accepted from your account, counted once."
         />
-
-        {/* Card 2: Reward Points */}
         <StatCard
+          testId="card-labeled"
           icon={
             <svg width="30" height="30" viewBox="0 0 28 28" fill="none" xmlns="http://www.w3.org/2000/svg">
-              <path
-                d="M14 3.5 L22.5 6.8 V13.2 C22.5 18.5 18.9 23.2 14 24.5 C9.1 23.2 5.5 18.5 5.5 13.2 V6.8 L14 3.5 Z"
-                stroke="#317827"
-                strokeWidth="2.2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-              <path
-                d="M10 13.5 L13 16.5 L18 10.5"
-                stroke="#317827"
-                strokeWidth="2.4"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
+              <path d="M5 14.5 L11 20.5 L23 8.5" stroke="#317827" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
           }
-          title="Reward Points"
-          value={dashboardData?.stats.points ?? 0}
-          subtext="Points earned for contributions"
-          infoDetail="Reward points awarded for verified uploads."
+          title="Labeled Images"
+          value={metric(summary?.labeled_images)}
+          subtext={
+            summary && summary.awaiting_review_images > 0
+              ? `${summary.awaiting_review_images} awaiting admin review`
+              : 'Labels saved and finalized'
+          }
+          infoDetail="Images whose current label was successfully finalized."
+        />
+        <StatCard
+          testId="card-trained"
+          icon={
+            <svg width="30" height="30" viewBox="0 0 28 28" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <rect x="7" y="7" width="14" height="14" rx="3" stroke="#317827" strokeWidth="2.2" />
+              <path d="M11 3.5 V7 M17 3.5 V7 M11 21 V24.5 M17 21 V24.5 M3.5 11 H7 M3.5 17 H7 M21 11 H24.5 M21 17 H24.5" stroke="#317827" strokeWidth="2" strokeLinecap="round" />
+            </svg>
+          }
+          title="Trained Images"
+          value={metric(summary?.trained_images)}
+          subtext="Used in completed AI training"
+          infoDetail="Your images included in a training milestone whose training job completed successfully."
+        />
+        <StatCard
+          testId="card-not-labeled"
+          onClick={togglePending}
+          active={showPending}
+          icon={
+            <svg width="30" height="30" viewBox="0 0 28 28" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <path d="M5 21.5 L5.8 17.5 L18 5.3 L22.7 10 L10.5 22.2 Z" stroke="#b45309" strokeWidth="2.2" strokeLinejoin="round" />
+              <path d="M15.5 7.8 L20.2 12.5" stroke="#b45309" strokeWidth="2.2" />
+            </svg>
+          }
+          title="Not Labeled Images"
+          value={metric(summary?.not_labeled_images)}
+          subtext={showPending ? 'Hide pending images' : 'View & open for labeling →'}
+          infoDetail="Uploaded images that do not have a finalized label yet. Click to see them."
         />
       </section>
+      {summaryError && (
+        <p style={{ color: '#b45309', fontSize: '0.85rem', marginTop: 8 }}>
+          Labeling statistics are not available right now.{' '}
+          <button type="button" onClick={fetchDashboard} style={{ background: 'none', border: 'none', color: '#166534', fontWeight: 700, cursor: 'pointer' }}>
+            Retry
+          </button>
+        </p>
+      )}
+      {showPending && <PendingImagesPanel onClose={togglePending} />}
 
       {/* 5. RECENT SUBMISSIONS SECTION */}
       <section style={{ marginTop: '32px' }}>
@@ -220,7 +251,7 @@ export const DashboardPage: React.FC = () => {
             backgroundColor: '#ffffff',
             borderRadius: '16px',
             border: '1px solid #e5e7eb',
-            overflow: 'hidden',
+            overflowX: 'auto',
             boxShadow: '0 1px 3px rgba(0,0,0,0.05)'
           }}>
             <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.9rem' }}>
@@ -231,6 +262,7 @@ export const DashboardPage: React.FC = () => {
                   <th style={{ padding: '12px 16px', fontWeight: 600 }}>Validation</th>
                   <th style={{ padding: '12px 16px', fontWeight: 600 }}>Credits</th>
                   <th style={{ padding: '12px 16px', fontWeight: 600 }}>Uploaded At</th>
+                  <th style={{ padding: '12px 16px', fontWeight: 600 }}>Labeling</th>
                 </tr>
               </thead>
               <tbody>
@@ -253,6 +285,25 @@ export const DashboardPage: React.FC = () => {
                     <td style={{ padding: '12px 16px', color: '#16a34a', fontWeight: 600 }}>+{sub.credits_awarded} pts</td>
                     <td style={{ padding: '12px 16px', color: '#9ca3af' }}>
                       {sub.uploaded_at ? new Date(sub.uploaded_at).toLocaleDateString() : 'N/A'}
+                    </td>
+                    <td style={{ padding: '12px 16px' }} data-testid={`recent-label-${sub.id}`}>
+                      {sub.label_state === 'labeled' ? (
+                        <span style={{ padding: '4px 10px', borderRadius: '9999px', fontSize: '0.75rem', fontWeight: 600, backgroundColor: '#dcfce7', color: '#15803d' }}>
+                          Labeled
+                        </span>
+                      ) : sub.label_state === 'unavailable' ? (
+                        <span style={{ fontSize: '0.8rem', color: '#9ca3af' }}>Unavailable</span>
+                      ) : sub.label_state ? (
+                        <button
+                          type="button"
+                          onClick={() => openForLabeling(navigate, { image_id: sub.id, batch_id: sub.batch_id }, '/dashboard')}
+                          style={{ padding: '5px 12px', borderRadius: 8, border: 'none', background: 'linear-gradient(135deg, #16a34a 0%, #15803d 100%)', color: '#fff', fontWeight: 600, fontSize: '0.8rem', cursor: 'pointer', whiteSpace: 'nowrap' }}
+                        >
+                          Open for Labeling
+                        </button>
+                      ) : (
+                        <span style={{ fontSize: '0.8rem', color: '#9ca3af' }}>—</span>
+                      )}
                     </td>
                   </tr>
                 ))}

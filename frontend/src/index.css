@@ -3557,3 +3557,116 @@ textarea {
 .faq-item-card:hover .faq-icon-wrapper {
   color: #168a1a !important;
 }
+/* ================= Block A9: labeling dashboard cards ================= */
+.stats-grid.stats-grid-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 20px;
+}
+
+.stat-card-clickable {
+  cursor: pointer;
+  transition: transform 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease;
+}
+
+.stat-card-clickable:hover,
+.stat-card-clickable:focus-visible {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 22px rgba(22, 101, 52, 0.14);
+  outline: none;
+}
+
+.stat-card-active {
+  border: 2px solid #f59e0b !important;
+}
+
+@media (max-width: 1200px) {
+  .stats-grid.stats-grid-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .stats-grid.stats-grid-4 {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ================= Block A9: admin labeling & training overview ================= */
+.a9-admin-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.a9-admin-card {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.a9-admin-value {
+  font-size: 26px;
+  font-weight: 800;
+  line-height: 1.15;
+}
+
+.a9-progress-rows {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0 28px;
+}
+
+.a9-admin-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--color-border);
+  background: #fffdf8;
+  color: #78350f;
+  font-weight: 600;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+@media (max-width: 1280px) {
+  .a9-admin-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 800px) {
+  .a9-admin-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .a9-progress-rows {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 480px) {
+  .a9-admin-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Block A9: phones — keep every sidebar action reachable and stack the workflow steps */
+@media (max-width: 600px) {
+  .sidebar-nav {
+    flex-wrap: wrap !important;
+    justify-content: center !important;
+  }
+
+  .steps-container {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 14px;
+  }
+
+  .step-connector {
+    display: none;
+  }
+}

@@ -167,14 +167,18 @@ def test_activate_model_endpoints(client, admin_auth, db):
 
 
 @patch("ultralytics.YOLO")
-def test_predict_model_caching(mock_yolo_cls, client, user_auth, dummy_weights):
+def test_predict_model_caching(mock_yolo_cls, client, user_auth, dummy_weights, monkeypatch):
+    # Caching of the PyTorch model is under test; the ONNX export path loads YOLO once more.
+    monkeypatch.setattr(settings, "YOLO_INFERENCE_BACKEND", "pytorch")
     mock_model_instance = MagicMock()
     mock_yolo_cls.return_value = mock_model_instance
     
+    import torch
     mock_box = MagicMock()
-    mock_box.cls = [0]
-    mock_box.conf = [0.85]
-    mock_box.xyxy = [[10.0, 20.0, 30.0, 40.0]]
+    # Real Ultralytics boxes expose tensors (the route calls .tolist()).
+    mock_box.cls = torch.tensor([0.0])
+    mock_box.conf = torch.tensor([0.85])
+    mock_box.xyxy = torch.tensor([[10.0, 20.0, 30.0, 40.0]])
     
     mock_result = MagicMock()
     mock_result.boxes = [mock_box]

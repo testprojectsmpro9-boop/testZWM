@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -165,6 +165,10 @@ def get_user_dashboard(current_user: User = Depends(get_current_user), db: Sessi
         .all()
     )
 
+    # Block A9: label state (from persisted lifecycle state) and A7.1 batch per submission
+    from app.services.dashboard_metrics_service import submission_label_fields
+    label_fields = submission_label_fields(db, current_user.user_id, recent_imgs)
+
     recent_submissions = [
         {
             "id": img.image_id,
@@ -173,6 +177,7 @@ def get_user_dashboard(current_user: User = Depends(get_current_user), db: Sessi
             "is_validated": bool(img.is_validated),
             "credits_awarded": img.credits_awarded or 0,
             "uploaded_at": img.uploaded_at.isoformat() if img.uploaded_at else None,
+            **label_fields[img.image_id],
         }
         for img in recent_imgs
     ]
@@ -193,3 +198,38 @@ def get_user_dashboard(current_user: User = Depends(get_current_user), db: Sessi
         "recent_submissions": recent_submissions
     }
 
+
+# ---------------------------------------------------------------------------
+# Block A9: labeling dashboard (owner-scoped, derived from lifecycle state)
+# ---------------------------------------------------------------------------
+
+@users_router.get("/me/labeling-summary", response_model=dict)
+def get_my_labeling_summary(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from app.services.dashboard_metrics_service import label_counts
+    return label_counts(db, current_user.user_id)
+
+
+@users_router.get("/me/pending-images", response_model=dict)
+def get_my_pending_images(
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from app.services.dashboard_metrics_service import pending_images
+    return pending_images(db, current_user.user_id, limit, offset)
+
+
+@users_router.get("/me/images/{image_id}/annotations", response_model=dict)
+def get_my_image_annotations(image_id: str, current_user: User = Depends(get_current_user),
+                             db: Session = Depends(get_db)):
+    """Saved annotations of one of the caller's own images (to resume a standalone image)."""
+    from app.models.annotation import Annotation
+    from app.routes.annotation import _annotation_to_dict
+
+    image = db.query(Image).filter(Image.image_id == image_id, Image.user_id == current_user.user_id).first()
+    if image is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found")
+    rows = (db.query(Annotation).filter(Annotation.image_id == image_id)
+            .order_by(Annotation.annotated_at, Annotation.annotation_id).all())
+    return {"annotations": [_annotation_to_dict(a) for a in rows], "count": len(rows)}

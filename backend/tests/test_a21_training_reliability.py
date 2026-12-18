@@ -263,7 +263,10 @@ class TestConcurrentPreparation:
 class TestFailClosedTrainingGuard:
     def test_directly_imported_training_function_is_blocked(self, tmp_path):
         with pytest.raises(RealTrainingBlocked):
-            direct_run_ultralytics_training(tmp_path / "data.yaml", "guard-check")
+            # Explicit CPU config: the guard must hold even when settings resolution succeeds.
+            direct_run_ultralytics_training(tmp_path / "data.yaml", "guard-check", config={
+                "architecture": "YOLO8", "base_weights": "yolov8n.pt", "epochs": 1, "imgsz": 64, "batch": 1,
+                "device": "cpu", "device_setting": "CPU", "optimizer": "SGD", "lr0": 0.01})
 
     def test_ultralytics_train_and_downloads_are_blocked(self):
         from ultralytics import YOLO

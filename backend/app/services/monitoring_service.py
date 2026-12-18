@@ -322,7 +322,9 @@ def summary(db: Session, now: Optional[datetime] = None) -> dict:
         workers = worker_status()
         running = (db.query(TrainingJob).filter(TrainingJob.status == "running")
                    .order_by(TrainingJob.created_at.desc(), TrainingJob.job_id).limit(10).all())
+        from app.services.history_scope import live_job_event_clause
         recent_failures = (db.query(TrainingJobEvent)
+                           .filter(live_job_event_clause())
                            .filter(TrainingJobEvent.event_type.in_(("failed", "retries_exhausted", "requeued",
                                                                      "dispatch_failed")))
                            .order_by(TrainingJobEvent.created_at.desc(), TrainingJobEvent.event_id).limit(5).all())
@@ -369,13 +371,16 @@ TIMELINE_SOURCES = ("training", "deployment", "evaluation")
 
 
 def timeline(db: Session, limit: int = 50, offset: int = 0, sources: Optional[set] = None,
-             since: Optional[datetime] = None) -> dict:
+             since: Optional[datetime] = None, include_history: bool = False) -> dict:
+    from app.services.history_scope import live_deployment_event_clause, live_job_event_clause
     sources = sources or set(TIMELINE_SOURCES)
     window = min(offset + limit, MAX_TIMELINE_WINDOW) + 1      # one extra row per source detects has_more
     items = []
     try:
         if "training" in sources:
             q = db.query(TrainingJobEvent)
+            if not include_history:
+                q = q.filter(live_job_event_clause())
             if since:
                 q = q.filter(TrainingJobEvent.created_at >= since)
             for e in q.order_by(TrainingJobEvent.created_at.desc(), TrainingJobEvent.event_id).limit(window).all():
@@ -384,6 +389,8 @@ def timeline(db: Session, limit: int = 50, offset: int = 0, sources: Optional[se
                               "message": redact(e.message)})
         if "deployment" in sources:
             q = db.query(DeploymentEvent)
+            if not include_history:
+                q = q.filter(live_deployment_event_clause())
             if since:
                 q = q.filter(DeploymentEvent.created_at >= since)
             for e in q.order_by(DeploymentEvent.created_at.desc(), DeploymentEvent.event_id).limit(window).all():

@@ -8,6 +8,10 @@ interface StatCardProps {
   subtext: string;
   infoDetail?: string;
   isSyncing?: boolean;
+  // Block A9: optional click-through (e.g. "Not Labeled Images" opens the pending list)
+  onClick?: () => void;
+  active?: boolean;
+  testId?: string;
 }
 
 export const StatCard: React.FC<StatCardProps> = ({
@@ -17,9 +21,31 @@ export const StatCard: React.FC<StatCardProps> = ({
   subtext,
   infoDetail,
   isSyncing = false,
+  onClick,
+  active = false,
+  testId,
 }) => {
+  const clickable = !!onClick;
   return (
-    <div className="stat-card" title={infoDetail}>
+    <div
+      className={`stat-card${clickable ? ' stat-card-clickable' : ''}${active ? ' stat-card-active' : ''}`}
+      title={infoDetail}
+      data-testid={testId}
+      onClick={onClick}
+      role={clickable ? 'button' : undefined}
+      tabIndex={clickable ? 0 : undefined}
+      aria-pressed={clickable ? active : undefined}
+      onKeyDown={
+        clickable
+          ? (e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onClick?.();
+              }
+            }
+          : undefined
+      }
+    >
       <CardLeafWatermark className="stat-card-leaf" size={85} />
       <div className="stat-icon-box">{icon}</div>
       <div className="stat-info">

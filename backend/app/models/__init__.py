@@ -21,6 +21,7 @@ from .training import (
 )
 from .user import Admin, User, RewardTransaction
 from .setting import SystemSetting
+from .upload_batch import UploadBatch, UploadBatchItem
 
 __all__ = [
     "Base",
@@ -49,4 +50,6 @@ __all__ = [
     "TrainingSnapshotImage",
     "RewardTransaction",
     "SystemSetting",
+    "UploadBatch",
+    "UploadBatchItem",
 ]

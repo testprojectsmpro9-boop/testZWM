@@ -75,6 +75,9 @@ def legacy_training(monkeypatch, tmp_path, worker, Session):
     monkeypatch.setattr(training_worker, "MODELS_DIR", tmp_path / "legacy_models")
     monkeypatch.setattr(training_worker, "DATASETS_ROOT", tmp_path / "worker_datasets")
     monkeypatch.setattr(training_worker, "RUNS_ROOT", tmp_path / "runs")
+    # ZWM-TRAINING-READY-01: automatic activation after legacy training is now OFF by
+    # default; these tests cover the explicit opt-in path through the deployment engine.
+    monkeypatch.setattr(settings, "LEGACY_AUTO_ACTIVATE_TRAINED_MODELS", True)
 
     def queue(db, version="v1"):
         job = TrainingJob(version=version, status="queued")
@@ -91,6 +94,10 @@ def _model_of(db, job_id):
 
 
 class TestLegacyTrainingActivation:
+    def test_legacy_auto_activation_is_off_by_default(self):
+        from app.config import Settings
+        assert Settings.model_fields["LEGACY_AUTO_ACTIVATE_TRAINED_MODELS"].default is False
+
     def test_celery_legacy_job_activates_through_engine(self, db, legacy_training, worker, deploy_env):
         job_id = legacy_training(db)
         result = worker(job_id)

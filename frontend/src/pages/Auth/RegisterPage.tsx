@@ -85,7 +85,12 @@ export const RegisterPage: React.FC = () => {
       await authService.register(email, password, username);
       navigate('/verify-email', { state: { email } });
     } catch (err: any) {
-      setError(err.message || 'Registration failed. Please try again.');
+      const message = typeof err?.message === 'string' ? err.message : '';
+      if (message.toLowerCase().includes('failed to fetch')) {
+        setError('Unable to reach the server. Please check your connection and try again.');
+      } else {
+        setError(message || 'Registration failed. Please try again.');
+      }
     } finally {
       setIsLoading(false);
     }

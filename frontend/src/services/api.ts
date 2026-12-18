@@ -1,13 +1,31 @@
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/api';
-const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/api';
+// An explicitly configured VITE_API_BASE_URL always wins. Without one, the dev server uses
+// the same-origin /api proxy (vite.config.ts), which also works through a development
+// tunnel; production builds keep the previous default.
+const API_BASE_URL =
+  import.meta.env.VITE_API_BASE_URL || (import.meta.env.DEV ? '/api' : 'http://localhost:8000/api');
+export const API_BASE = API_BASE_URL;
+
+const REQUEST_TIMEOUT_MS = 30_000;
+const UPLOAD_TIMEOUT_MS = 120_000;    // FormData bodies (image uploads) may be large
+
+export class RequestTimeoutError extends Error {
+  constructor(ms: number) {
+    super(`The server did not respond within ${Math.round(ms / 1000)} seconds. Please try again.`);
+    this.name = 'RequestTimeoutError';
+  }
+}
 
 /**
- * Generic request helper for User API endpoints
+ * Generic request helper for User API endpoints.
+ * Every request is aborted after ``timeoutMs`` (RequestTimeoutError), so callers'
+ * loading states always settle; a caller-provided AbortSignal still cancels it.
  */
 export async function request<T>(
   endpoint: string,
-  options: RequestInit = {}
+  options: RequestInit & { timeoutMs?: number } = {}
 ): Promise<T> {
+  const { timeoutMs, ...init } = options;
+  options = init;
   const token =
     localStorage.getItem('zwm_token') ||
     localStorage.getItem('zwm_admin_token') ||
@@ -28,10 +46,23 @@ export async function request<T>(
 
   const url = `${API_BASE}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`;
 
+  const limit = timeoutMs ?? (options.body instanceof FormData ? UPLOAD_TIMEOUT_MS : REQUEST_TIMEOUT_MS);
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, limit);
+  const callerSignal = options.signal;
+  const forwardAbort = () => controller.abort(callerSignal?.reason);
+  if (callerSignal?.aborted) forwardAbort();
+  else callerSignal?.addEventListener('abort', forwardAbort, { once: true });
+
   try {
     const response = await fetch(url, {
       ...options,
       headers,
+      signal: controller.signal,
     });
 
     if (!response.ok) {
@@ -46,9 +77,59 @@ export async function request<T>(
 
     return (await response.json()) as T;
   } catch (err: any) {
-    console.warn(`[API] Request to ${endpoint} failed:`, err.message);
-    throw err;
+    const error = timedOut ? new RequestTimeoutError(limit) : err;
+    console.warn(`[API] Request to ${endpoint} failed:`, error?.message);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    callerSignal?.removeEventListener('abort', forwardAbort);
   }
+}
+
+/** Failure loading an image file; ``status`` is the HTTP status (0 = server unreachable). */
+export class ImageFileError extends Error {
+  constructor(public status: number, message: string) {
+    super(message);
+    this.name = 'ImageFileError';
+  }
+}
+
+/**
+ * Fetch an image file with the Authorization header and return an object URL for it
+ * (the caller revokes it). A plain <img src> cannot send the header, and the backend
+ * never accepts a token in the URL, where it would end up in logs and history.
+ */
+export async function fetchImageObjectUrl(imageId: string, signal?: AbortSignal): Promise<string> {
+  const token =
+    localStorage.getItem('zwm_token') ||
+    localStorage.getItem('zwm_admin_token') ||
+    sessionStorage.getItem('zwm_admin_token');
+
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}/images/${encodeURIComponent(imageId)}/file`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      cache: 'no-store',      // every load is authorized by the server, never served from cache
+      signal,
+    });
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    throw new ImageFileError(0, 'Unable to reach the server.');
+  }
+
+  if (!response.ok) {
+    if (response.status === 401) {
+      localStorage.removeItem('zwm_token');
+      localStorage.removeItem('zwm_user');
+      localStorage.removeItem('zwm_stats');
+    }
+    const errorData = await response.json().catch(() => ({}));
+    throw new ImageFileError(
+      response.status,
+      errorData.error?.message || errorData.detail || errorData.message || `HTTP ${response.status}`
+    );
+  }
+  return URL.createObjectURL(await response.blob());
 }
 
 /**
@@ -99,6 +180,23 @@ export const adminLogin = async (email: string, password: string) => {
     throw new Error(errorMessage);
   }
 
+  return await response.json();
+};
+
+// Block A9: labeling/training cards and milestone progress (admin only)
+export const fetchLabelingAnalytics = async () => {
+  const token = getToken();
+  const response = await fetch(`${API_BASE_URL}/admin/analytics/labeling`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!response.ok) {
+    if (response.status === 401 || response.status === 403) {
+      clearToken();
+    }
+    const data = await response.json().catch(() => ({}));
+    throw new Error(data.error?.message || data.detail || 'Failed to fetch labeling analytics');
+  }
   return await response.json();
 };
 
@@ -467,6 +565,14 @@ const adminRequest = async (path: string, method: string = 'GET', body?: any) =>
 };
 
 export const fetchModelCandidates = () => adminMlRequest('/candidates');
+
+// Request (idempotently) an evaluation of a candidate on its snapshot's held-out test split.
+export const requestCandidateEvaluation = (modelId: string) =>
+  adminMlRequest(`/candidates/${encodeURIComponent(modelId)}/evaluations`, 'POST');
+
+// Put a FAILED snapshot training job back in the queue (same immutable snapshot).
+export const retryTrainingJob = (jobId: string) =>
+  adminMlRequest(`/jobs/${encodeURIComponent(jobId)}/retry`, 'POST');
 
 export const fetchCandidateApproval = (modelId: string) =>
   adminMlRequest(`/candidates/${encodeURIComponent(modelId)}/approval`);

@@ -12,19 +12,23 @@ ALLOWED_FORMATS = {"JPEG", "PNG", "WEBP"}
 
 def check_format(image_path):
     try:
-        image = Image.open(image_path)
+        with Image.open(image_path) as image:
+            image_format = image.format
 
-        if image.format not in ALLOWED_FORMATS:
+        if image_format not in ALLOWED_FORMATS:
             return {
                 "status": "reject",
-                "message": f"Unsupported format: {image.format}"
+                "message": f"Unsupported format: {image_format}"
             }
 
         return {
             "status": "pass",
-            "message": f"Valid format: {image.format}"
+            "message": f"Valid format: {image_format}"
         }
 
+    except Image.DecompressionBombError:
+        # Pillow refuses to even open headers this large (Block A7.1).
+        return _too_large()
     except Exception:
         return {
             "status": "reject",
@@ -33,13 +37,58 @@ def check_format(image_path):
 
 
 # --------------------------------------------------
+# 1b. CHECK DECODED-SIZE LIMITS (Block A7.1)
+# --------------------------------------------------
+
+def _too_large(max_pixels=None, max_side=None):
+    from app.config import settings
+    max_pixels = max_pixels or settings.MAX_IMAGE_PIXELS
+    max_side = max_side or settings.MAX_IMAGE_SIDE
+    return {
+        "status": "reject",
+        "message": f"Image dimensions are too large. The maximum is {max_side} pixels per side "
+                   f"and {max_pixels / 1_000_000:.0f} megapixels."
+    }
+
+
+def check_decoded_limits(image_path, max_pixels=None, max_side=None):
+    """Reject images whose decoded size is too large, using only the header (no pixel decode)."""
+    from app.config import settings
+    max_pixels = max_pixels or settings.MAX_IMAGE_PIXELS
+    max_side = max_side or settings.MAX_IMAGE_SIDE
+    too_large = _too_large(max_pixels, max_side)
+    try:
+        with Image.open(image_path) as image:
+            width, height = image.size
+    except Image.DecompressionBombError:
+        return too_large
+    except Exception:
+        return {
+            "status": "reject",
+            "message": "Invalid or unreadable image file"
+        }
+
+    if width > max_side or height > max_side or width * height > max_pixels:
+        return too_large
+
+    return {
+        "status": "pass",
+        "message": f"Decoded size is within limits: {width}x{height}"
+    }
+
+
+# --------------------------------------------------
 # 2. CHECK CORRUPTED IMAGE
 # --------------------------------------------------
 
 def check_corrupted(image_path):
     try:
-        image = Image.open(image_path)
-        image.verify()
+        with Image.open(image_path) as image:
+            image.verify()
+        # verify() checks structure only; a full decode also catches truncated or
+        # malformed pixel data. Safe: decoded-size limits were checked before.
+        with Image.open(image_path) as image:
+            image.load()
 
         return {
             "status": "pass",
@@ -59,9 +108,8 @@ def check_corrupted(image_path):
 
 def check_dimensions(image_path, min_width=200, min_height=200):
     try:
-        image = Image.open(image_path)
-
-        width, height = image.size
+        with Image.open(image_path) as image:
+            width, height = image.size
 
         if width < min_width or height < min_height:
             return {
@@ -186,6 +234,15 @@ def validate_image(image_path, existing_hashes=None):
         return {
             "valid": False,
             "reason": "format",
+            "checks": results
+        }
+
+    results["limits"] = check_decoded_limits(image_path)
+
+    if results["limits"]["status"] == "reject":
+        return {
+            "valid": False,
+            "reason": "limits",
             "checks": results
         }
 
@@ -398,6 +455,7 @@ def validate_ai_category_match(image_path: str, selected_category_name: str) -> 
             "confidence": 0.0,
             "validation_result": "NEEDS_HUMAN_REVIEW",
             "status": "pending_admin_review",
-            "reason": f"Inference processing error: {str(e)}",
+            # Exception text can contain filesystem paths; only its type is kept (A7.1).
+            "reason": f"Inference processing error ({type(e).__name__}). Sent for admin review.",
             "is_validated": False,
         })

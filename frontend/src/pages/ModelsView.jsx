@@ -5,6 +5,7 @@ import {
   fetchCandidateApproval,
   approveCandidate,
   rejectCandidate,
+  requestCandidateEvaluation,
   activateModelVersion,
   fetchDeployments,
   fetchDeploymentEvents,
@@ -96,6 +97,16 @@ const ModelsView = () => {
     if (!window.confirm(`Approve candidate ${status.version} based on evaluation ${short(status.latest_evaluation_id)}?`)) return;
     const reason = window.prompt('Optional approval note:') || undefined;
     runAction(() => approveCandidate(status.model_id, status.latest_evaluation_id, reason), `Candidate ${status.version} approved.`);
+  };
+
+  const handleEvaluate = (status) => {
+    runAction(async () => {
+      const r = await requestCandidateEvaluation(status.model_id);
+      if (r && r.created === false) {
+        throw new Error(`An evaluation of ${status.version} with the current policy already exists ` +
+          `(${r.evaluation?.status || 'unknown'}${r.evaluation?.gate_decision ? `, ${r.evaluation.gate_decision}` : ''}).`);
+      }
+    }, `Evaluation of ${status.version} requested. It runs on the training worker; refresh to see the result.`);
   };
 
   const handleReject = (status) => {
@@ -233,6 +244,12 @@ const ModelsView = () => {
                               <X size={14} /> Reject
                             </button>
                           </>
+                        )}
+                        {st && !st.is_current && (lifecycle === 'not_evaluated' || lifecycle === 'not_eligible') && (
+                          <button type="button" className="login-btn" data-testid={`evaluate-${c.model_id}`} style={{ width: 'auto', padding: '6px 12px', fontSize: '12px', borderRadius: '8px' }} disabled={busy} onClick={() => handleEvaluate(st)}
+                            title="Evaluate on the snapshot's held-out test images with the current evaluation policy">
+                            <RefreshCw size={14} /> Evaluate
+                          </button>
                         )}
                         {st && st.deployable && (
                           <button type="button" className="login-btn" style={{ width: 'auto', padding: '6px 12px', fontSize: '12px', borderRadius: '8px', backgroundColor: '#15803d' }} disabled={busy || !!inProgress} onClick={() => handleActivate(st)}>

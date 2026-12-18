@@ -147,8 +147,13 @@ def to_dict(rec: PredictionRecord, include_requester: bool = False) -> dict:
 
 def list_predictions(db: Session, *, requested_by: Optional[str] = None, image_id: Optional[str] = None,
                      source: Optional[str] = None, status: Optional[str] = None, model_version_id: Optional[str] = None,
-                     limit: int = 50, offset: int = 0, include_requester: bool = False) -> dict:
+                     limit: int = 50, offset: int = 0, include_requester: bool = False,
+                     include_history: bool = False) -> dict:
     q = db.query(PredictionRecord)
+    if not include_history:
+        # Predictions of images archived out of the live tables are history (see history_scope).
+        from app.services.history_scope import live_prediction_clause
+        q = q.filter(live_prediction_clause())
     if requested_by is not None:
         q = q.filter(PredictionRecord.requested_by == requested_by)
     if image_id:

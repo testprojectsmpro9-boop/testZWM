@@ -61,6 +61,9 @@ class Settings(BaseSettings):
     # -----------------------------------------------------------------------
     RATE_LIMIT_AUTH: str = "10/minute"     # login, register, forgot-password
     RATE_LIMIT_DEFAULT: str = "60/minute"  # general API endpoints
+    # Image uploads (Block A7.1), counted per authenticated user — not per IP, so
+    # users behind the dev proxy / a tunnel / a shared NAT do not share one bucket.
+    RATE_LIMIT_UPLOAD: str = "60/minute;600/hour"
 
     # -----------------------------------------------------------------------
     # Storage
@@ -69,6 +72,20 @@ class Settings(BaseSettings):
     UPLOAD_FOLDER: str = os.path.join(
         os.path.abspath(os.path.dirname(os.path.dirname(__file__))), "uploads"
     )
+
+    # Upload safety (Block A7.1). The per-file cap matches the frontend's 10 MB
+    # limit and is enforced while streaming; the request cap bounds the whole
+    # multipart body (file + form fields + boundaries) before the route runs.
+    MAX_UPLOAD_FILE_BYTES: int = 10 * 1024 * 1024
+    MAX_UPLOAD_REQUEST_BYTES: int = 11 * 1024 * 1024
+    # Decoded-image limits, checked from the image header before any full decode
+    # (protects Pillow/OpenCV against decompression bombs).
+    MAX_IMAGE_PIXELS: int = 40_000_000
+    MAX_IMAGE_SIDE: int = 10_000
+    # Multi-image upload batches (Block A7.1 Part 2). Batches are recovery metadata
+    # only; they expire after TEMP_EXPIRY_DAYS like the temporary images they track.
+    MAX_UPLOAD_BATCH_FILES: int = 50
+    MAX_OPEN_UPLOAD_BATCHES: int = 10
 
     # AWS S3 — required only when STORAGE_TYPE=s3
     AWS_ACCESS_KEY_ID: str = ""
@@ -115,6 +132,18 @@ class Settings(BaseSettings):
     TRAINING_HEARTBEAT_SECONDS: int = 60
     TRAINING_LEASE_GRACE_SECONDS: int = 300
     TRAINING_MAX_ATTEMPTS: int = 3
+    # Real YOLO training (ZWM-TRAINING-READY-01). Every run writes into its own
+    # directory under TRAINING_RUNS_DIR and the weights are taken from THAT run's
+    # trainer (never "the newest best.pt anywhere"). Base weights named by the admin
+    # architecture setting are looked up in TRAINING_BASE_WEIGHTS_DIR first.
+    TRAINING_RUNS_DIR: str = os.path.join(
+        os.path.abspath(os.path.dirname(os.path.dirname(__file__))),
+        "runs",
+        "zwm_training",
+    )
+    TRAINING_BASE_WEIGHTS_DIR: str = os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
+    # Dataloader workers for training (0 = main process; safest on Windows workers).
+    TRAINING_DATALOADER_WORKERS: int = 0
 
     # Candidate evaluation (Block A3): isolated, read-only evaluation datasets and
     # the fixed evaluation configuration (part of each evaluation's config hash).
@@ -145,7 +174,9 @@ class Settings(BaseSettings):
     # Block A4.1: legacy (non-snapshot) training jobs register their model and then
     # request activation through the deployment engine (same lock, staging, audit).
     # False = trained legacy models stay inactive until an admin activates them.
-    LEGACY_AUTO_ACTIVATE_TRAINED_MODELS: bool = True
+    # ZWM-TRAINING-READY-01: default False -- finishing a training run must never
+    # activate a model by itself; activation follows evaluation + approval (A3/A4).
+    LEGACY_AUTO_ACTIVATE_TRAINED_MODELS: bool = False
     # A running deployment renews its lease at this interval, so recovery never
     # takes over a live activation/rollback (must be well below the lease).
     DEPLOYMENT_HEARTBEAT_SECONDS: int = 60
@@ -233,6 +264,12 @@ def security_problems(s: "Settings") -> list:
     problems = []
     if not s.DATABASE_URL.strip():
         problems.append("DATABASE_URL must be set in the environment (.env); there is no built-in default")
+    if not 0 < s.MAX_UPLOAD_FILE_BYTES <= s.MAX_UPLOAD_REQUEST_BYTES:
+        problems.append("MAX_UPLOAD_FILE_BYTES must be positive and not larger than MAX_UPLOAD_REQUEST_BYTES")
+    if s.MAX_IMAGE_PIXELS <= 0 or s.MAX_IMAGE_SIDE <= 0:
+        problems.append("MAX_IMAGE_PIXELS and MAX_IMAGE_SIDE must be positive")
+    if s.MAX_UPLOAD_BATCH_FILES < 1 or s.MAX_OPEN_UPLOAD_BATCHES < 1:
+        problems.append("MAX_UPLOAD_BATCH_FILES and MAX_OPEN_UPLOAD_BATCHES must be at least 1")
     if bool(s.ADMIN_EMAIL.strip()) != bool(s.ADMIN_PASSWORD.strip()):
         problems.append("ADMIN_EMAIL and ADMIN_PASSWORD must be set together (or both left empty)")
     if s.is_production:

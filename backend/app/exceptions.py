@@ -56,7 +56,9 @@ async def zwm_exception_handler(request: Request, exc: ZWMException):
                 "code": exc.error_code,
                 "message": exc.message,
                 "request_id": req_id
-            }
+            },
+            # FastAPI-compatible mirror: the frontend and API clients read ``detail``.
+            "detail": exc.message,
         }
     )
 
@@ -78,16 +80,25 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
     elif exc.status_code == 429:
         error_code = "TOO_MANY_REQUESTS"
         
+    elif exc.status_code == 413:
+        error_code = "PAYLOAD_TOO_LARGE"
+    elif exc.status_code == 503:
+        error_code = "SERVICE_UNAVAILABLE"
+
     logger.error(f"HTTP exception: {error_code} - {exc.detail}", extra={"error_code": error_code, "status_code": exc.status_code})
     return JSONResponse(
         status_code=exc.status_code,
+        # Keep headers the exception declares (Retry-After on 429, WWW-Authenticate on 401).
+        headers=getattr(exc, "headers", None),
         content={
             "success": False,
             "error": {
                 "code": error_code,
                 "message": exc.detail,
                 "request_id": req_id
-            }
+            },
+            # FastAPI-compatible mirror: the frontend and API clients read ``detail``.
+            "detail": exc.detail,
         }
     )
 
@@ -109,7 +120,8 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
                 "code": "VALIDATION_ERROR",
                 "message": message,
                 "request_id": req_id
-            }
+            },
+            "detail": message,
         }
     )
 

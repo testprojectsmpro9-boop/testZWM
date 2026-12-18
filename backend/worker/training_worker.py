@@ -10,9 +10,9 @@ Usage:
 
 Notes:
 - Uses the project's SQLAlchemy SessionLocal and TrainingJob/ModelVersion models.
-- Prepares a local YOLO dataset under worker/datasets/{job_id} from uploads/permanent/*
+- Prepares a local YOLO dataset under worker/datasets/{job_id} from training-eligible DB images only
 - Calls ultralytics.YOLO.train(...) to start training (this requires ultralytics installed and GPU for reasonable speed).
-- After training completes, searches for best.pt under runs/ and copies it to backend/models/{version}_{job_id}_best.pt
+- After training completes, takes THIS run's best.pt (trainer save_dir) and copies it to backend/models/{version}_{job_id}_best.pt
 - Updates TrainingJob and creates a ModelVersion row; activation goes through the A4 deployment engine (lock, staging, audit).
 
 This worker is intentionally simple for development use.
@@ -73,70 +73,47 @@ def claim_queued_job(db) -> Optional[TrainingJob]:
     return job
 
 
+class DatasetNotReadyError(RuntimeError):
+    """No usable, governed training data: training must not start."""
+
+
 def build_dataset_from_permanent(dest_dir: Path) -> Tuple[Path, int, List[str]]:
     """
-    Scan settings.UPLOAD_FOLDER/dataset and build YOLO-style dataset under dest_dir for training.
+    Build the legacy YOLO dataset under dest_dir from the DATABASE's training-eligible
+    images only (images.training_sequence set = governed, finalized labels).
+
+    Fail-closed (fresh-start hardening, incorporated from code_fix.patch 2026-11-14 in
+    ZWM-TRAINING-READY-01):
+      * never scans upload folders, so files without a live image row (stale datasets,
+        test residue, archived cycles) can never be trained on;
+      * never fabricates labels or a synthetic sample image (the former fallbacks wrote
+        "0 0.5 0.5 0.8 0.8" labels for un-annotated uploads and a generated green square);
+      * raises DatasetNotReadyError when there is nothing eligible or when an eligible
+        image's image/label file is missing.
     Returns (data_yaml_path, nc, names).
     """
-    uploads_root = Path(settings.UPLOAD_FOLDER)
-    dataset_root = uploads_root / "dataset"
+    from app.services.training_dataset_service import eligible_images_query
 
     images = []  # list of (img_path, txt_path)
-
-    # 1. Scan category-based dataset folder structure: uploads/dataset/{category_slug}/images & labels
-    if dataset_root.exists():
-        for cat_dir in dataset_root.iterdir():
-            if not cat_dir.is_dir():
+    missing = []
+    db = SessionLocal()
+    try:
+        for img in eligible_images_query(db).order_by(Image.training_sequence).all():
+            src_img = Path(img.permanent_s3_path) if img.permanent_s3_path else None
+            src_txt = Path(img.yolo_txt_path) if img.yolo_txt_path else None
+            if not (src_img and src_img.is_file() and src_txt and src_txt.is_file()):
+                missing.append(img.image_id)
                 continue
-            imgs_dir = cat_dir / "images"
-            lbls_dir = cat_dir / "labels"
-            if imgs_dir.exists():
-                for f in imgs_dir.iterdir():
-                    if f.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}:
-                        img = f
-                        txt = (lbls_dir / f"{f.stem}.txt") if lbls_dir.exists() else f.with_suffix('.txt')
-                        if txt.exists():
-                            images.append((img, txt))
+            images.append((src_img, src_txt))
+    finally:
+        db.close()
+
+    if missing:
+        raise DatasetNotReadyError(
+            f"{len(missing)} training-eligible image(s) have a missing image or label file; "
+            f"refusing to train on a partial dataset (first: {missing[0]})")
     if not images:
-        temp_root = uploads_root / "temporary"
-        if temp_root.exists():
-            for root_path, _, files in os.walk(temp_root):
-                for file_name in files:
-                    if os.path.splitext(file_name)[1].lower() in {".jpg", ".jpeg", ".png", ".webp"}:
-                        img = Path(root_path) / file_name
-                        txt = img.with_suffix('.txt')
-                        if not txt.exists():
-                            with open(txt, "w") as tf:
-                                tf.write("0 0.5 0.5 0.8 0.8\n")
-                        images.append((img, txt))
-
-    # 4. Ultimate fallback: Create clean sample dataset so YOLO training always succeeds
-    if not images:
-        demo_dir = dataset_root / "plastic"
-        demo_imgs = demo_dir / "images"
-        demo_lbls = demo_dir / "labels"
-        demo_imgs.mkdir(parents=True, exist_ok=True)
-        demo_lbls.mkdir(parents=True, exist_ok=True)
-
-        sample_img = demo_imgs / "sample_waste_01.jpg"
-        sample_txt = demo_lbls / "sample_waste_01.txt"
-
-        if not sample_img.exists():
-            try:
-                from PIL import Image as PILImage, ImageDraw
-                img = PILImage.new('RGB', (640, 640), color=(220, 245, 220))
-                draw = ImageDraw.Draw(img)
-                draw.rectangle([100, 100, 540, 540], fill=(34, 139, 34), outline=(0, 100, 0))
-                img.save(sample_img)
-            except Exception:
-                with open(sample_img, "wb") as f:
-                    f.write(b'\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x01\x00`\x00`\x00\x00\xFF\xD9')
-
-        if not sample_txt.exists():
-            with open(sample_txt, "w") as tf:
-                tf.write("0 0.5 0.5 0.7 0.7\n")
-
-        images.append((sample_img, sample_txt))
+        raise DatasetNotReadyError("no training-eligible images: nothing to train on")
 
     # Read categories and build names list
     db = SessionLocal()
@@ -189,24 +166,133 @@ def build_dataset_from_permanent(dest_dir: Path) -> Tuple[Path, int, List[str]]:
     return data_yaml, nc, names
 
 
-def find_best_pt(runs_root: Path) -> Optional[Path]:
-    """Search runs/ and home directory runs/ for the most recently modified best.pt file."""
-    search_paths = [runs_root, Path.home() / "runs", Path.cwd() / "runs"]
-    best_files = []
-    for sp in search_paths:
-        if sp.exists():
-            best_files.extend(list(sp.rglob("**/weights/best.pt")))
-            best_files.extend(list(sp.rglob("**/best.pt")))
-    if not best_files:
-        return None
-    best_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    return best_files[0]
-
-
-def run_ultralytics_training(data_yaml: Path, run_name: str, epochs: int = 50, imgsz: int = 640) -> Tuple[Optional[Path], Dict]:
+def find_run_best_pt(save_dir: Optional[Path], run_name: str, not_before: float) -> Optional[Path]:
     """
-    Run ultralytics YOLO training. Returns (best_pt_path, metrics_dict)
-    The metrics dict may include mAP if ultralytics exposes it; otherwise empty.
+    best.pt produced by THIS training run only: the trainer's own save_dir (fallback
+    runs/detect/<run_name>), written after the run started. Never searches other runs,
+    ~/runs or the working directory, so an older model's weights can never be returned.
+    """
+    candidates = []
+    if save_dir is not None:
+        candidates.append(Path(save_dir) / "weights" / "best.pt")
+    candidates.append(RUNS_ROOT / "detect" / run_name / "weights" / "best.pt")
+    for cand in candidates:
+        try:
+            if cand.is_file() and cand.stat().st_size > 0 and cand.stat().st_mtime >= not_before:
+                return cand
+        except OSError:
+            continue
+    logger.error("Training run %s produced no fresh best.pt (checked %s)", run_name,
+                 ", ".join(str(c) for c in candidates))
+    return None
+
+
+class TrainingConfigError(ValueError):
+    """The administrator training settings cannot be turned into a valid YOLO run."""
+
+
+# Admin "YOLO Model Architecture" setting -> pretrained base weights.
+ARCHITECTURE_WEIGHTS = {
+    "YOLO8": "yolov8n.pt",
+    "YOLOV8": "yolov8n.pt",
+    "YOLOV8N": "yolov8n.pt",
+    "YOLO11N": "yolo11n.pt",
+    "YOLO11": "yolo11s.pt",
+    "YOLO12": "yolo12n.pt",
+}
+DEVICE_SETTINGS = {"GPU (CUDA)": "cuda", "GPU": "cuda", "CUDA": "cuda", "CPU": "cpu"}
+OPTIMIZERS = {"SGD", "Adam", "AdamW", "NAdam", "RAdam", "RMSProp", "auto"}
+
+
+def resolve_training_config(db=None) -> Dict:
+    """
+    Turn the administrator's ML pipeline settings (system_settings row 1) into
+    explicit Ultralytics training arguments. Fails closed: an unknown architecture,
+    an invalid number or a GPU request on a machine without CUDA raises
+    TrainingConfigError -- there is no silent fallback to other weights or devices.
+    """
+    from app.models.setting import SystemSetting
+
+    own = db is None
+    db = db or SessionLocal()
+    try:
+        row = db.query(SystemSetting).filter(SystemSetting.id == 1).first()
+        col = SystemSetting.__table__.c
+
+        def value(name):
+            v = getattr(row, name, None) if row is not None else None
+            return v if v is not None else col[name].default.arg
+        arch, epochs, image_size = value("active_model"), value("epochs"), value("image_size")
+        batch, device_label, optimizer, lr0 = value("batch_size"), value("device"), value("optimizer"), value("learning_rate")
+    finally:
+        if own:
+            db.close()
+
+    key = str(arch or "").strip().upper().replace(" ", "")
+    if key not in ARCHITECTURE_WEIGHTS:
+        raise TrainingConfigError(f"unsupported model architecture setting {arch!r}; "
+                                  f"supported: {sorted(set(ARCHITECTURE_WEIGHTS))}")
+    weights_name = ARCHITECTURE_WEIGHTS[key]
+    local = Path(settings.TRAINING_BASE_WEIGHTS_DIR) / weights_name
+    base_weights = str(local) if local.is_file() else weights_name  # else: official download by name
+
+    try:
+        imgsz = int(str(image_size).replace("×", "x").lower().split("x")[0].strip())
+    except (TypeError, ValueError):
+        raise TrainingConfigError(f"invalid image size setting {image_size!r}")
+    if not 32 <= imgsz <= 2048 or imgsz % 32:
+        raise TrainingConfigError(f"image size {imgsz} must be a multiple of 32 between 32 and 2048")
+    if not isinstance(epochs, int) or not 1 <= epochs <= 1000:
+        raise TrainingConfigError(f"invalid epochs setting {epochs!r}")
+    if not isinstance(batch, int) or not 1 <= batch <= 512:
+        raise TrainingConfigError(f"invalid batch size setting {batch!r}")
+    if optimizer not in OPTIMIZERS:
+        raise TrainingConfigError(f"unsupported optimizer {optimizer!r}")
+    try:
+        lr0 = float(lr0)
+    except (TypeError, ValueError):
+        raise TrainingConfigError(f"invalid learning rate {lr0!r}")
+    if not 0 < lr0 <= 1:
+        raise TrainingConfigError(f"learning rate {lr0} out of range (0, 1]")
+
+    kind = DEVICE_SETTINGS.get(str(device_label).strip())
+    if kind is None:
+        raise TrainingConfigError(f"unsupported device setting {device_label!r}")
+    if kind == "cuda":
+        import torch
+        if not torch.cuda.is_available():
+            raise TrainingConfigError(
+                "device setting is GPU (CUDA) but no CUDA device is available on this worker; "
+                "set the training device to CPU or run the worker on a GPU host")
+        device = "0"
+    else:
+        device = "cpu"
+
+    return {
+        "architecture": str(arch), "base_weights": base_weights, "epochs": epochs, "imgsz": imgsz,
+        "batch": batch, "device": device, "device_setting": str(device_label),
+        "optimizer": optimizer, "lr0": lr0,
+    }
+
+
+def _metrics_from(result) -> Dict:
+    """Validation metrics of the finished run, as Ultralytics reported them (no invention)."""
+    rd = getattr(result, "results_dict", None)
+    if not isinstance(rd, dict):
+        return {}
+    pick = {"precision": "metrics/precision(B)", "recall": "metrics/recall(B)",
+            "map50": "metrics/mAP50(B)", "map50_95": "metrics/mAP50-95(B)", "fitness": "fitness"}
+    out = {k: float(rd[v]) for k, v in pick.items() if rd.get(v) is not None}
+    out["source"] = "ultralytics_final_validation_on_val_split"
+    return out
+
+
+def run_ultralytics_training(data_yaml: Path, run_name: str, config: Optional[Dict] = None) -> Tuple[Optional[Path], Dict]:
+    """
+    Real Ultralytics YOLO training with the administrator's settings.
+    Returns (best_pt_path_of_THIS_run, metrics). The run writes into its own
+    directory under TRAINING_RUNS_DIR; the weights path comes from this run's
+    trainer, so a best.pt of any other run can never be picked up.
     """
     try:
         from ultralytics import YOLO
@@ -214,26 +300,28 @@ def run_ultralytics_training(data_yaml: Path, run_name: str, epochs: int = 50, i
         logger.exception("ultralytics not installed: %s", exc)
         raise
 
-    # Use a small default model if not configured
-    model_name = getattr(settings, 'YOLO_TRAINING_MODEL', 'yolov8n.pt')
-    logger.info("Starting training: model=%s data=%s epochs=%s imgsz=%s", model_name, data_yaml, epochs, imgsz)
-    model = YOLO(model_name)
-
-    # Train; the ultralytics API will save runs under ./runs
-    result = model.train(data=str(data_yaml), epochs=epochs, imgsz=imgsz, name=run_name, exist_ok=True)
-
-    # Attempt to extract metrics (may vary by ultralytics version)
-    metrics = {}
-    try:
-        # result may be a list or object; search return for 'metrics' or 'mAP'
-        if hasattr(result, 'metrics'):
-            metrics = getattr(result, 'metrics') or {}
-        elif isinstance(result, list) and len(result) > 0 and hasattr(result[0], 'metrics'):
-            metrics = getattr(result[0], 'metrics') or {}
-    except Exception:
-        metrics = {}
-
-    best = find_best_pt(RUNS_ROOT)
+    config = config or resolve_training_config()
+    project = Path(settings.TRAINING_RUNS_DIR)
+    project.mkdir(parents=True, exist_ok=True)
+    started = time.time() - 1.0          # filesystem mtime granularity
+    logger.info("YOLO_TRAINING_START | run=%s | data=%s | config=%s", run_name, data_yaml, config)
+    model = YOLO(config["base_weights"])
+    result = model.train(
+        data=str(data_yaml), epochs=config["epochs"], imgsz=config["imgsz"], batch=config["batch"],
+        device=config["device"], optimizer=config["optimizer"], lr0=config["lr0"],
+        project=str(project), name=run_name, exist_ok=False, workers=settings.TRAINING_DATALOADER_WORKERS,
+        plots=False, verbose=False,
+    )
+    trainer = getattr(model, "trainer", None)
+    save_dir = getattr(trainer, "save_dir", None)
+    best = find_run_best_pt(Path(save_dir) if save_dir else None, run_name, started)
+    if best is None:
+        return None, {}
+    metrics = _metrics_from(result)
+    metrics["training_config"] = config
+    metrics["run_dir"] = str(save_dir)
+    metrics["epochs_completed"] = int(getattr(trainer, "epoch", -1)) + 1
+    logger.info("YOLO_TRAINING_DONE | run=%s | best=%s | metrics=%s", run_name, best, metrics)
     return best, metrics
 
 

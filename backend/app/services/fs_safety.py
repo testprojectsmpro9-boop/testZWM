@@ -32,7 +32,7 @@ PROTECTED_REPO_PATHS = tuple(
 # Settings that name data locations; under tests all of them must be inside the test root.
 DATA_PATH_SETTINGS = (
     "UPLOAD_FOLDER", "YOLO_MODEL_PATH", "TRAINING_DATASETS_DIR", "CANDIDATE_MODELS_DIR",
-    "EVALUATION_DIR", "DEPLOYED_MODELS_DIR",
+    "EVALUATION_DIR", "DEPLOYED_MODELS_DIR", "TRAINING_RUNS_DIR",
 )
 
 
